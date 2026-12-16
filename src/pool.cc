@@ -1,0 +1,756 @@
+/**
+ * @file   pool.cc
+ *
+ * @ingroup math
+ *
+ * @brief Implements the commodity pool: commodity creation, lookup, aliasing,
+ *        and exchange recording.
+ *
+ * The commodity pool is the central registry for all commodity_t and
+ * annotated_commodity_t instances.  This file implements the create/find/
+ * find_or_create family for both plain and annotated commodities, the alias
+ * mechanism (with its retired_commodities safety net), and the exchange()
+ * methods that record lot-based commodity conversions with proper cost
+ * breakdown and annotation.  It also contains the parsers for P directives
+ * and price expressions.
+ */
+
+#include <system.hh>
+
+#include "amount.h"
+#include "commodity.h"
+#include "annotate.h"
+#include "pool.h"
+#include "history.h"
+#include "quotes.h"
+#include "expr.h"
+#include "scope.h"
+
+namespace abacus {
+
+std::shared_ptr<commodity_pool_t> commodity_pool_t::current_pool;
+
+/**
+ * @brief Construct a new commodity pool with a null commodity.
+ *
+ * The null commodity (empty symbol) is created immediately and marked as
+ * BUILTIN | NOMARKET.  It serves as a sentinel for amounts that have no
+ * commodity (pure numeric values).  The default quote_leeway is 86400
+ * seconds (24 hours), meaning downloaded prices are considered fresh
+ * for one day.
+ */
+commodity_pool_t::commodity_pool_t()
+    : default_commodity(nullptr), keep_base(false), quote_leeway(86400), get_quotes(false),
+      get_commodity_quote(commodity_quote_from_script),
+      get_commodity_batch_quote(commodity_batch_quote_from_script) {
+  null_commodity = create("");
+  null_commodity->add_flags(COMMODITY_BUILTIN | COMMODITY_NOMARKET);
+  TRACE_CTOR(commodity_pool_t, "");
+}
+
+/**
+ * @brief Create a new commodity with the given symbol.
+ *
+ * Allocates a new base_t and commodity_t, wraps the symbol in quotes if it
+ * contains characters from invalid_chars (e.g., spaces or digits), inserts
+ * the commodity into the commodities map, and registers it as a node in the
+ * price history graph.  The caller must ensure the symbol does not already
+ * exist in the pool.
+ */
+commodity_t* commodity_pool_t::create(const string& symbol) {
+  std::shared_ptr<commodity_t::base_t> base_commodity(new commodity_t::base_t(symbol));
+  std::shared_ptr<commodity_t> commodity(new commodity_t(this, base_commodity));
+
+  DEBUG("pool.commodities", "Creating base commodity " << symbol);
+
+  // Create the "qualified symbol" version of this commodity's symbol
+  if (commodity_t::symbol_needs_quotes(symbol)) {
+    commodity->qualified_symbol = "\"";
+    *commodity->qualified_symbol += symbol;
+    *commodity->qualified_symbol += "\"";
+  }
+
+  DEBUG("pool.commodities", "Creating commodity '" << symbol << "'");
+
+#if DEBUG_ON
+  std::pair<commodities_map::iterator, bool> result =
+#endif
+      commodities.insert(commodities_map::value_type(symbol, commodity));
+#if DEBUG_ON
+  assert(result.second);
+#endif
+
+  commodity_price_history.add_commodity(*commodity.get());
+
+  return commodity.get();
+}
+
+/** @brief Look up a commodity by its symbol.  Returns nullptr if not found. */
+commodity_t* commodity_pool_t::find(const string& symbol) {
+  DEBUG("pool.commodities", "Find commodity " << symbol);
+
+  if (auto i = commodities.find(symbol); i != commodities.end())
+    return (*i).second.get();
+  return nullptr;
+}
+
+/** @brief Look up a commodity by symbol, creating it if it does not exist. */
+commodity_t* commodity_pool_t::find_or_create(const string& symbol) {
+  DEBUG("pool.commodities", "Find-or-create commodity " << symbol);
+  if (commodity_t* commodity = find(symbol))
+    return commodity;
+  return create(symbol);
+}
+
+/**
+ * @brief Create an alias mapping @p name to @p referent's commodity entry.
+ *
+ * After aliasing, looking up @p name in the commodities map returns the same
+ * shared_ptr as the referent's canonical entry.  If @p name was previously
+ * mapped to a different commodity (e.g., created implicitly by a pricedb
+ * parse before the alias directive was seen), the old commodity is moved to
+ * retired_commodities to keep it alive -- existing amount_t objects may still
+ * hold raw pointers to it.  Any price history on the old commodity is
+ * transferred to the referent via commodity_history::alias_commodity.
+ *
+ * Aliasing the same name to the same referent is idempotent.
+ */
+commodity_t* commodity_pool_t::alias(const string& name, commodity_t& referent) {
+  commodities_map::const_iterator i = commodities.find(referent.base_symbol());
+  assert(i != commodities.end());
+
+  auto [iter, inserted] = commodities.insert(commodities_map::value_type(name, (*i).second));
+  if (!inserted) {
+    if (iter->second.get() == (*i).second.get()) {
+      // The alias is already registered with the same referent; this is idempotent.
+      return iter->second.get();
+    }
+    // The name was previously used for a different commodity (e.g., created implicitly
+    // by pricedb parsing before the alias directive was processed, or an include file
+    // with commodity aliases was included multiple times).
+    //
+    // Keep the old commodity alive (to prevent dangling raw pointers held by existing
+    // amount_t objects in the price history), transfer price history to the referent,
+    // then remap the commodities map entry.
+    retired_commodities.push_back(iter->second);
+    commodity_price_history.alias_commodity(*iter->second.get(), referent);
+    iter->second = (*i).second;
+  }
+
+  return (*iter).second.get();
+}
+
+/// @name Annotated commodity operations
+/// @{
+
+/**
+ * @brief Create an annotated commodity from a symbol and annotation.
+ *
+ * If the annotation is non-empty, the base commodity is looked up (or
+ * created) and then wrapped in an annotated_commodity_t.  If the
+ * annotation is empty, falls through to the plain create().
+ */
+commodity_t* commodity_pool_t::create(const string& symbol, const annotation_t& details) {
+  DEBUG("pool.commodities", "commodity_pool_t::create[ann] " << "symbol " << symbol << '\n'
+                                                             << details);
+
+  if (details)
+    return create(*find_or_create(symbol), details);
+  else
+    return create(symbol);
+}
+
+/** @brief Look up an annotated commodity by symbol and annotation details. */
+commodity_t* commodity_pool_t::find(const string& symbol, const annotation_t& details) {
+  DEBUG("pool.commodities", "commodity_pool_t::find[ann] " << "symbol " << symbol << '\n'
+                                                           << details);
+
+  if (auto i = annotated_commodities.find(annotated_commodities_map::key_type(symbol, details));
+      i != annotated_commodities.end()) {
+    DEBUG("pool.commodities", "commodity_pool_t::find[ann] found "
+                                  << "symbol " << (*i).second->base_symbol() << '\n'
+                                  << as_annotated_commodity(*(*i).second.get()).details);
+    return (*i).second.get();
+  } else {
+    return nullptr;
+  }
+}
+
+/** @brief Look up an annotated commodity by symbol, creating it if needed. */
+commodity_t* commodity_pool_t::find_or_create(const string& symbol, const annotation_t& details) {
+  DEBUG("pool.commodities", "commodity_pool_t::find_or_create[ann] " << "symbol " << symbol << '\n'
+                                                                     << details);
+
+  if (details) {
+    if (commodity_t* ann_comm = find(symbol, details)) {
+      assert(ann_comm->annotated && as_annotated_commodity(*ann_comm).details);
+      return ann_comm;
+    } else {
+      return create(symbol, details);
+    }
+  } else {
+    return find_or_create(symbol);
+  }
+}
+
+/** @brief Look up an annotated commodity by base commodity reference, creating if needed. */
+commodity_t* commodity_pool_t::find_or_create(commodity_t& comm, const annotation_t& details) {
+  DEBUG("pool.commodities", "commodity_pool_t::find_or_create[ann:comm] "
+                                << "symbol " << comm.base_symbol() << '\n'
+                                << details);
+
+  if (details) {
+    if (commodity_t* ann_comm = find(comm.base_symbol(), details)) {
+      assert(ann_comm->annotated && as_annotated_commodity(*ann_comm).details);
+      return ann_comm;
+    }
+
+    if (commodity_t* fuzzy = find_annotation_fuzzy(comm.base_symbol(), details))
+      return fuzzy;
+
+    return create(comm, details);
+  } else {
+    return &comm;
+  }
+}
+
+/**
+ * @brief Fuzzy-match an annotation against existing annotated commodities.
+ *
+ * When an exact lookup for @p details in @p annotated_commodities fails,
+ * the lookup may still refer to an existing lot whose price is the same
+ * to the user-typed precision but differs at the full GMP rational level.
+ * This arises whenever a total cost divides unevenly (e.g. 23.60 / 23 =
+ * 118/115 ≈ 1.0260869565...), so the computed per-unit lot price carries
+ * more precision than a user who then references the lot by its displayed
+ * value (e.g. {1.026087 EUR}).
+ *
+ * To merge such references with their originating lot, this helper scans
+ * entries with the same base symbol and identical non-price details
+ * (date, tag, value expression, and ANNOTATION_PRICE_FIXATED), and
+ * accepts a candidate whose price matches @p details.price after both are
+ * rounded to the lesser of their quantity precisions.  The fuzzy match is
+ * restricted to crossing the computed/user boundary (one side has
+ * ANNOTATION_PRICE_CALCULATED, the other does not) so that two distinct
+ * user-typed lots remain separate even when their prices would coincide
+ * after rounding.
+ *
+ * Returns the matching commodity when exactly one candidate qualifies,
+ * or nullptr when there is no match (or when multiple candidates tie,
+ * in which case the lookup is ambiguous and falls through to creation).
+ */
+commodity_t* commodity_pool_t::find_annotation_fuzzy(const string& symbol,
+                                                     const annotation_t& details) {
+  if (!details.price || !details.price->has_commodity())
+    return nullptr;
+
+  const bool lookup_is_calc = details.has_flags(ANNOTATION_PRICE_CALCULATED);
+
+  annotated_commodity_t* match = nullptr;
+  bool ambiguous = false;
+
+  for (auto it = annotated_commodities.lower_bound(
+           annotated_commodities_map::key_type(symbol, annotation_t()));
+       it != annotated_commodities.end(); ++it) {
+    if (it->first.first != symbol)
+      break;
+
+    const annotation_t& existing = it->first.second;
+    if (!existing.price || !existing.price->has_commodity())
+      continue;
+    if (existing.price->commodity() != details.price->commodity())
+      continue;
+    if (existing.date != details.date || existing.tag != details.tag)
+      continue;
+    if (existing.value_expr.has_value() != details.value_expr.has_value())
+      continue;
+    if (existing.value_expr && details.value_expr &&
+        existing.value_expr->text() != details.value_expr->text())
+      continue;
+    if ((existing.flags() & ANNOTATION_SEMANTIC_FLAGS) !=
+        (details.flags() & ANNOTATION_SEMANTIC_FLAGS))
+      continue;
+    if (existing.has_flags(ANNOTATION_PRICE_CALCULATED) == lookup_is_calc)
+      continue;
+
+    const int min_prec =
+        static_cast<int>(std::min(details.price->precision(), existing.price->precision()));
+    amount_t rounded_lookup = *details.price;
+    rounded_lookup.in_place_roundto(min_prec);
+    amount_t rounded_existing = *existing.price;
+    rounded_existing.in_place_roundto(min_prec);
+
+    if (rounded_lookup == rounded_existing) {
+      if (match) {
+        ambiguous = true;
+        break;
+      }
+      match = it->second.get();
+    }
+  }
+
+  if (ambiguous)
+    return nullptr;
+  if (match)
+    DEBUG("pool.commodities", "commodity_pool_t::find_annotation_fuzzy matched "
+                                  << "symbol " << symbol << '\n'
+                                  << details << "\nto existing\n"
+                                  << as_annotated_commodity(*match).details);
+  return match;
+}
+
+/**
+ * @brief Create an annotated_commodity_t wrapping a base commodity.
+ *
+ * The base commodity must not already be annotated, and the annotation
+ * must be non-empty.  The new annotated commodity is inserted into the
+ * annotated_commodities map keyed by (base_symbol, details).  Flags on
+ * the base commodity are updated to record whether fixated or floating
+ * price annotations have been seen (COMMODITY_SAW_ANN_PRICE_FIXATED,
+ * COMMODITY_SAW_ANN_PRICE_FLOAT), which influences find_price() behavior.
+ */
+annotated_commodity_t* commodity_pool_t::create(commodity_t& comm, const annotation_t& details) {
+  DEBUG("pool.commodities", "commodity_pool_t::create[ann:comm] " << "symbol " << comm.base_symbol()
+                                                                  << '\n'
+                                                                  << details);
+
+  assert(comm);
+  assert(!comm.has_annotation());
+  assert(details);
+
+  std::shared_ptr<annotated_commodity_t> commodity(new annotated_commodity_t(&comm, details));
+
+  comm.add_flags(COMMODITY_SAW_ANNOTATED);
+  if (details.price) {
+    if (details.has_flags(ANNOTATION_PRICE_FIXATED))
+      comm.add_flags(COMMODITY_SAW_ANN_PRICE_FIXATED);
+    else
+      comm.add_flags(COMMODITY_SAW_ANN_PRICE_FLOAT);
+  }
+
+  DEBUG("pool.commodities", "Creating annotated commodity " << "symbol " << commodity->base_symbol()
+                                                            << '\n'
+                                                            << details);
+
+#if DEBUG_ON
+  std::pair<annotated_commodities_map::iterator, bool> result =
+#endif
+      annotated_commodities.insert(annotated_commodities_map::value_type(
+          annotated_commodities_map::key_type(comm.base_symbol(), details), commodity));
+#if DEBUG_ON
+  assert(result.second);
+#endif
+
+  return commodity.get();
+}
+
+/// @}
+
+/// @name Exchange and price operations
+/// @{
+
+/**
+ * @brief Record a simple per-unit exchange rate in the price history.
+ *
+ * Resolves through any annotation to the base commodity, then delegates
+ * to commodity_t::add_price.
+ */
+void commodity_pool_t::exchange(commodity_t& commodity, const amount_t& per_unit_cost,
+                                const datetime_t& moment) {
+  DEBUG("commodity.prices.add", "exchanging commodity " << commodity << " at per unit cost "
+                                                        << per_unit_cost << " on " << moment);
+
+  commodity_t& base_commodity(commodity.annotated ? as_annotated_commodity(commodity).referent()
+                                                  : commodity);
+
+  base_commodity.add_price(moment, per_unit_cost);
+}
+
+/**
+ * @brief Record a full commodity exchange with lot annotation.
+ *
+ * This is the workhorse for "@" and "@@" cost expressions in postings.
+ * It performs these steps:
+ *   1. Compute the per-unit cost (dividing total cost by quantity for @@).
+ *   2. Normalize the per-unit cost to display precision so that lot prices
+ *      computed from total costs can be matched by users (an earlier report).
+ *   3. Optionally record a market price in the history graph (skipped for
+ *      fixated prices and lot-basis consumption -- an earlier report).
+ *   4. Build an annotation_t with price, date, and tag; mark computed
+ *      fields with ANNOTATION_*_CALCULATED flags.
+ *   5. Re-annotate the original amount with the new lot information.
+ *   6. Return the cost_breakdown_t with the annotated amount, the final
+ *      cost (what was paid), and the basis cost (using any prior lot price).
+ */
+cost_breakdown_t commodity_pool_t::exchange(const amount_t& amount, const amount_t& cost,
+                                            const bool is_per_unit, const bool add_price,
+                                            const std::optional<datetime_t>& moment,
+                                            const std::optional<string>& tag,
+                                            const std::optional<date_t>& lot_date) {
+  DEBUG("commodity.prices.add", "exchange: " << amount << " for " << cost);
+  DEBUG("commodity.prices.add", "exchange: is-per-unit   = " << is_per_unit);
+#if DEBUG_ON
+  if (moment)
+    DEBUG("commodity.prices.add", "exchange: moment        = " << *moment);
+  if (tag)
+    DEBUG("commodity.prices.add", "exchange: tag           = " << *tag);
+#endif
+
+  commodity_t& commodity(amount.commodity());
+
+  annotation_t* current_annotation = nullptr;
+  if (commodity.annotated)
+    current_annotation = &as_annotated_commodity(commodity).details;
+
+  amount_t per_unit_cost = (is_per_unit || amount.is_zero()) ? cost.abs() : (cost / amount).abs();
+
+  if (!cost.has_commodity())
+    per_unit_cost.clear_commodity();
+
+  if (cost.has_annotation())
+    per_unit_cost = per_unit_cost.strip_annotations(keep_details_t());
+
+  // Normalize per-unit cost to a stable precision so that lot prices are
+  // deterministic regardless of how the total cost was written.  Without
+  // this, `@@ $250` and `@@ $250.00` would produce different per-unit
+  // prices because the internal precision metadata of the cost amount
+  // differs (0 vs 2), leading to different division precisions.
+  //
+  // For costs computed by division (total cost / quantity), the rounding
+  // precision is derived from the divisor (quantity) precision and the
+  // cost commodity's display precision, deliberately excluding the
+  // dividend (total cost) precision.  This ensures that $250 and $250.00
+  // -- which are the same GMP rational -- produce identical per-unit
+  // prices after rounding (fixes an earlier report).
+  //
+  // For per-unit costs (no division), the existing display_precision()
+  // is used, preserving the user-typed precision (fixes an earlier report).
+  if (per_unit_cost.has_commodity() && per_unit_cost.keep_precision()) {
+    int round_prec;
+    if (!is_per_unit && !amount.is_zero()) {
+      round_prec = boost::numeric_cast<int>(
+          amount.precision() + per_unit_cost.commodity().precision() + amount_t::extend_by_digits);
+    } else {
+      round_prec = boost::numeric_cast<int>(per_unit_cost.display_precision());
+    }
+    per_unit_cost.in_place_roundto(round_prec);
+  }
+
+  DEBUG("commodity.prices.add", "exchange: per-unit-cost = " << per_unit_cost);
+
+  // Do not record commodity exchanges where amount's commodity has a
+  // fixated price, since this does not establish a market value for the
+  // base commodity.
+  //
+  // Also skip recording a price when the cost has a lot price annotation
+  // whose currency matches the amount's commodity.  In that case the cost
+  // is a lot-basis consumption rather than a true market exchange: the
+  // implied rate (amount / cost) is an artifact of the lot, not a new
+  // market price.  Recording it would incorrectly mark the cost commodity
+  // as COMMODITY_PRIMARY and cause -V to stop converting it (an earlier report).
+  bool cost_has_lot_price_in_amount_currency =
+      cost.has_annotation() && cost.annotation().price &&
+      cost.annotation().price->has_commodity() &&
+      cost.annotation().price->commodity().referent() == commodity.referent();
+
+  if (add_price && !per_unit_cost.is_realzero() &&
+      (current_annotation == nullptr ||
+       !(current_annotation->price && current_annotation->has_flags(ANNOTATION_PRICE_FIXATED))) &&
+      !cost_has_lot_price_in_amount_currency &&
+      commodity.referent() != per_unit_cost.commodity().referent()) {
+    exchange(commodity, per_unit_cost, moment ? *moment : CURRENT_TIME());
+  }
+
+  cost_breakdown_t breakdown;
+  breakdown.final_cost = !is_per_unit ? cost : cost * amount.abs();
+
+  DEBUG("commodity.prices.add", "exchange: final-cost    = " << breakdown.final_cost);
+
+  if (current_annotation && current_annotation->price)
+    breakdown.basis_cost = (*current_annotation->price * amount).unrounded();
+  else
+    breakdown.basis_cost = breakdown.final_cost;
+
+  DEBUG("commodity.prices.add", "exchange: basis-cost    = " << breakdown.basis_cost);
+
+  annotation_t annotation(
+      per_unit_cost,
+      lot_date ? lot_date
+               : (moment ? std::optional<date_t>(moment->date()) : std::optional<date_t>{}),
+      tag);
+
+  annotation.add_flags(ANNOTATION_PRICE_CALCULATED);
+  if (current_annotation && current_annotation->has_flags(ANNOTATION_PRICE_FIXATED))
+    annotation.add_flags(ANNOTATION_PRICE_FIXATED);
+  if (!lot_date && moment)
+    annotation.add_flags(ANNOTATION_DATE_CALCULATED);
+  if (tag)
+    annotation.add_flags(ANNOTATION_TAG_CALCULATED);
+
+  breakdown.amount = amount_t(amount, annotation);
+
+  DEBUG("commodity.prices.add", "exchange: amount        = " << breakdown.amount);
+
+  return breakdown;
+}
+
+/// @}
+
+/// @name Price directive parsing
+/// @{
+
+/**
+ * @brief Parse a price directive line ("P DATE [TIME] SYMBOL AMOUNT").
+ *
+ * The line is split into whitespace-separated fields.  If a time component
+ * is present, it is combined with the date into a full datetime; otherwise,
+ * midnight is assumed.  The commodity symbol is parsed (handling quoted
+ * symbols), and the remaining text is parsed as the price amount.
+ *
+ * On success, the commodity is looked up (or created) in the pool, the
+ * price is optionally added to the history graph, and the commodity is
+ * marked COMMODITY_KNOWN.  The price commodity's precision may be updated
+ * from the parsed amount if it was previously at the default.
+ */
+std::optional<std::pair<commodity_t*, price_point_t>>
+commodity_pool_t::parse_price_directive(char* line, bool do_not_add_price, bool no_date) {
+  char* date_field_ptr = line;
+  char* time_field_ptr = next_element(date_field_ptr);
+  if (!time_field_ptr)
+    return std::nullopt;
+  string date_field = date_field_ptr; // NOLINT(bugprone-unused-local-non-trivial-variable)
+
+  char* symbol_and_price;
+  datetime_t datetime;
+  string symbol;
+
+  if (!no_date && std::isdigit(static_cast<unsigned char>(time_field_ptr[0]))) {
+    symbol_and_price = next_element(time_field_ptr);
+    if (!symbol_and_price)
+      return std::nullopt;
+
+    datetime = parse_datetime(date_field + " " + time_field_ptr);
+  } else if (!no_date && std::isdigit(static_cast<unsigned char>(date_field_ptr[0]))) {
+    symbol_and_price = time_field_ptr;
+    datetime = datetime_t(parse_date(date_field));
+  } else {
+    symbol = date_field_ptr;
+    symbol_and_price = time_field_ptr;
+    datetime = CURRENT_TIME();
+  }
+
+  if (symbol.empty())
+    commodity_t::parse_symbol(symbol_and_price, symbol);
+
+  price_point_t point;
+  point.when = datetime;
+
+  // A parenthesized price expression (an earlier report) allows the price to be
+  // computed from an expression which may reference multiple commodities,
+  // e.g. "P 2015-01-01 bicur (€0.45 + $0.55)".  The enclosing parentheses
+  // signal that the remaining text should be parsed as a value expression
+  // rather than as a plain amount.  If the expression evaluates to a
+  // multi-commodity balance (a "basket"), the result is attached as a
+  // value_expr on the commodity so that later valuations can reprice the
+  // basket into whatever target commodity is requested.  Otherwise the
+  // collapsed amount is recorded as a normal price history entry.
+  char* price_ptr = skip_ws(symbol_and_price);
+  if (price_ptr && *price_ptr == '(') {
+    expr_t value_expr{string(price_ptr)};
+    value_t result(
+        value_expr.calc(scope_t::default_scope ? *scope_t::default_scope : *scope_t::empty_scope));
+    if (result.is_balance() && result.as_balance().amounts.size() > 1) {
+      // Store the literal balance as the commodity's value expression so
+      // that find_price_from_expr can reprice it to whatever target
+      // commodity is requested at query time.
+      std::ostringstream expr_text;
+      expr_text << '(';
+      bool first = true;
+      for (const auto& pair : result.as_balance().amounts) {
+        if (!first)
+          expr_text << " + ";
+        pair.second.print(expr_text);
+        first = false;
+      }
+      expr_text << ')';
+      if (commodity_t* commodity = find_or_create(symbol)) {
+        commodity->set_value_expr(expr_t(expr_text.str()));
+        commodity->add_flags(COMMODITY_KNOWN);
+        return std::pair<commodity_t*, price_point_t>(commodity, point);
+      }
+      return std::nullopt;
+    }
+    point.price = result.to_amount();
+  } else {
+    (void)point.price.parse(symbol_and_price, PARSE_NO_MIGRATE);
+  }
+  VERIFY(point.price.valid());
+
+  // Update the price commodity's precision based on the parsed amount.
+  // When PARSE_NO_MIGRATE is used, the commodity precision isn't automatically
+  // updated during parsing, so we need to do it manually here. However, only
+  // update if the commodity's precision is at the default value (0) AND the
+  // commodity hasn't been explicitly declared (COMMODITY_KNOWN) or had its
+  // format set (COMMODITY_STYLE_NO_MIGRATE). This ensures we don't override
+  // precision set by commodity directives, D directives, or N directives.
+  if (point.price.has_commodity()) {
+    commodity_t& price_commodity = point.price.commodity();
+    if (price_commodity.precision() == 0 && !price_commodity.has_flags(COMMODITY_KNOWN) &&
+        !price_commodity.has_flags(COMMODITY_STYLE_NO_MIGRATE)) {
+      price_commodity.set_precision(point.price.precision());
+      price_commodity.add_flags(COMMODITY_PRECISION_FROM_PRICE);
+    }
+  }
+
+  DEBUG("commodity.download", "Looking up symbol: " << symbol);
+  if (commodity_t* commodity = find_or_create(symbol)) {
+    if (point.price.has_commodity() && commodity->referent() == point.price.commodity().referent())
+      throw_(parse_error,
+             _f("A price directive may not use the same commodity for both source and price: %1%") %
+                 symbol);
+    DEBUG("commodity.download",
+          "Adding price for " << symbol << ": " << point.when << " " << point.price);
+    if (!do_not_add_price)
+      commodity->add_price(point.when, point.price, true);
+    commodity->add_flags(COMMODITY_KNOWN);
+    return std::pair<commodity_t*, price_point_t>(commodity, point);
+  }
+
+  return std::nullopt;
+}
+
+/**
+ * @brief Parse a "COMMODITY=PRICE[;PRICE;...]" expression.
+ *
+ * Splits the string at '=' to obtain the commodity name on the left and
+ * one or more semicolon-separated price amounts on the right.  Each price
+ * is added to the commodity's history at the given moment (or now).  Used
+ * by the --exchange/-X command-line option.
+ */
+commodity_t* commodity_pool_t::parse_price_expression(const std::string& str, const bool add_prices,
+                                                      const std::optional<datetime_t>& moment) {
+  string::size_type eq_pos = str.find('=');
+  string commodity_name = (eq_pos != string::npos) ? str.substr(0, eq_pos) : str;
+  boost::trim(commodity_name);
+
+  if (commodity_t* commodity = find_or_create(commodity_name)) {
+    if (eq_pos != string::npos && add_prices) {
+      string prices_str = str.substr(eq_pos + 1);
+      std::vector<string> prices;
+      boost::split(prices, prices_str, boost::is_any_of(";"));
+      for (const string& p : prices) {
+        if (!p.empty())
+          commodity->add_price(moment ? *moment : CURRENT_TIME(), amount_t(p));
+      }
+    }
+    return commodity;
+  }
+  return nullptr;
+}
+
+/// @}
+
+/// @name Batch quote prefetching
+/// @{
+
+/**
+ * @brief Pre-fetch price quotes for all eligible commodities in batch.
+ *
+ * Collects every commodity that might need a fresh quote (not builtin,
+ * not flagged NOMARKET, and without a last_quote within quote_leeway
+ * seconds of the wall clock).  For each candidate, the exchange commodity
+ * is inferred from the most recent price in the history graph.  Candidates
+ * are grouped by exchange commodity and each group is passed to the batch
+ * quote callback in a single invocation.
+ *
+ * On success, last_quote is set to the wall-clock time so that
+ * per-commodity check_for_updated_price() calls during the report skip
+ * the download.  If batch returns no results for a group, last_quote is
+ * not set, allowing the per-commodity path to try individually.
+ */
+void commodity_pool_t::prefetch_quotes() {
+  if (!get_quotes)
+    return;
+
+  DEBUG("commodity.download", "prefetch_quotes: scanning commodities for batch download");
+
+  // Two-pass grouping: first collect each commodity's candidate exchange,
+  // then exclude commodities that are themselves used as an exchange for
+  // other commodities.  Without this, a currency like "$" would be grouped
+  // for download because the price graph has reverse edges from posting
+  // exchanges (e.g. "10 AAPL / $-1000" creates a $ -> AAPL edge).
+
+  struct candidate_t {
+    commodity_t* comm;
+    const commodity_t* exchange;
+  };
+  std::vector<candidate_t> candidates;
+  std::set<const commodity_t*> exchange_set;
+
+  for (auto& [symbol, comm_ptr] : commodities) {
+    commodity_t& comm = *comm_ptr;
+
+    if (&comm == null_commodity)
+      continue;
+    if (comm.has_flags(COMMODITY_NOMARKET) || comm.has_flags(COMMODITY_BUILTIN))
+      continue;
+
+    // Skip commodities that already have a recent quote this session.
+    if (comm.referent().base->last_quote) {
+      time_duration_t::sec_type secs_since_last =
+          (TRUE_CURRENT_TIME() - *comm.referent().base->last_quote).total_seconds();
+      if (secs_since_last < quote_leeway)
+        continue;
+    }
+
+    // Only consider commodities that have existing price history.
+    if (std::optional<price_point_t> point =
+            commodity_price_history.find_price(comm.referent(), CURRENT_TIME())) {
+      const commodity_t* exchange = nullptr;
+      if (point->price.has_commodity())
+        exchange = point->price.commodity_ptr();
+      candidates.push_back({&comm, exchange});
+      if (exchange)
+        exchange_set.insert(exchange);
+    }
+  }
+
+  // Build groups, skipping any commodity that is itself an exchange
+  // commodity for other commodities (e.g. "$" when stocks are priced
+  // in dollars).
+  std::map<const commodity_t*, std::vector<std::reference_wrapper<commodity_t>>> groups;
+
+  for (auto& [comm, exchange] : candidates) {
+    if (exchange_set.count(&comm->referent()))
+      continue;
+    groups[exchange].push_back(std::ref(*comm));
+  }
+
+  if (groups.empty()) {
+    DEBUG("commodity.download", "prefetch_quotes: no commodities eligible for download");
+    return;
+  }
+
+  for (auto& [exchange, batch] : groups) {
+    DEBUG("commodity.download",
+          "prefetch_quotes: batch of "
+              << batch.size() << " commodities"
+              << (exchange ? string(" in terms of ") + exchange->symbol() : string()));
+
+    std::vector<std::pair<commodity_t*, price_point_t>> results =
+        get_commodity_batch_quote(batch, exchange);
+
+    if (results.empty())
+      continue;
+
+    // Mark every commodity that got a result so per-commodity download
+    // is skipped during the report.
+    for (auto& [comm, pp] : results) {
+      comm->referent().base->last_quote = TRUE_CURRENT_TIME();
+    }
+  }
+}
+
+/// @}
+
+} // namespace abacus

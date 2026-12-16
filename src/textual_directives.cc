@@ -1,0 +1,1126 @@
+/**
+ * @file   textual_directives.cc
+ * @brief  Directive parsing for the textual journal parser.
+ *
+ * @ingroup data
+ *
+ * This file implements all of the non-transaction directives that can appear
+ * in a Abacus journal file.  Directives configure the journal's metadata
+ * (accounts, commodities, payees, tags), control parsing scope (`apply`,
+ * `include`, `year`), embed expressions and assertions, and handle time
+ * tracking (clock-in/out).
+ *
+ * The directives fall into several categories:
+ *
+ *   **Declaration directives** -- `account`, `commodity`, `payee`, `tag`
+ *   Pre-declare entities and attach sub-properties (alias, format, etc.).
+ *
+ *   **Scope directives** -- `apply account`, `apply tag`, `apply fixed`,
+ *   `apply year`, `end apply`
+ *   Push/pop entries on the apply stack to affect all subsequent items.
+ *
+ *   **Legacy single-character directives** -- `A`, `C`, `D`, `N`, `P`, `Y`
+ *   Inherited from the original Abacus format; each has a word-based
+ *   equivalent in the general_directive() dispatch table.
+ *
+ *   **File directives** -- `include`, `comment`/`test`, `--option`
+ *   Control which files are parsed and how options are set.
+ *
+ *   **Expression directives** -- `eval`/`expr`/`def`/`define`, `assert`,
+ *   `check`, `value`
+ *   Evaluate or verify value expressions at parse time.
+ *
+ *   **Python directives** -- `import`, `python`
+ *   Execute Python code (requires Boost.Python).
+ *
+ *   **Time tracking** -- `i`/`I` (clock-in), `o`/`O` (clock-out)
+ *   Record time-log events that are converted to transactions.
+ *
+ * The general_directive() method is the main dispatch table, mapping
+ * directive keywords to handler methods via a switch on the first character.
+ */
+
+#include "textual_internal.h"
+
+namespace abacus {
+
+using detail::application_t;
+using detail::fixed_rate_t;
+using detail::instance_t;
+
+/*--- Time Tracking Directives ---*/
+
+#if TIMELOG_SUPPORT
+
+void instance_t::clock_in_directive(char* line, bool capitalized) {
+  if (std::strlen(line) < 21)
+    throw_(parse_error, _("Clock-in/out directive is too short"));
+  string datetime(line, 2, 19); // NOLINT(bugprone-unused-local-non-trivial-variable)
+
+  char* p = skip_ws(line + 22);
+  char* n = next_element(p, true);
+  char* end = n ? next_element(n, true) : nullptr;
+
+  if (end && *end == ';')
+    end = skip_ws(end + 1);
+  else
+    end = nullptr;
+
+  position_t position;
+  position.pathname = context.pathname_ref;
+  position.beg_pos = context.line_beg_pos;
+  position.beg_line = context.linenum;
+  position.end_pos = context.curr_pos;
+  position.end_line = context.linenum;
+  position.sequence = context.sequence++;
+
+  datetime_t when = parse_datetime(datetime);
+  time_xact_t event(position, when, capitalized, p ? top_account()->find_account(p) : nullptr,
+                    n ? n : "", end ? end : "");
+
+  timelog.clock_in(event);
+}
+
+void instance_t::clock_out_directive(char* line, bool capitalized) {
+  if (std::strlen(line) < 21)
+    throw_(parse_error, _("Clock-in/out directive is too short"));
+  string datetime(line, 2, 19); // NOLINT(bugprone-unused-local-non-trivial-variable)
+
+  char* p = skip_ws(line + 22);
+  char* n = next_element(p, true);
+  char* end = n ? next_element(n, true) : nullptr;
+
+  if (end && *end == ';')
+    end = skip_ws(end + 1);
+  else
+    end = nullptr;
+
+  position_t position;
+  position.pathname = context.pathname_ref;
+  position.beg_pos = context.line_beg_pos;
+  position.beg_line = context.linenum;
+  position.end_pos = context.curr_pos;
+  position.end_line = context.linenum;
+  position.sequence = context.sequence++;
+
+  datetime_t when = parse_datetime(datetime);
+  time_xact_t event(position, when, capitalized, p ? top_account()->find_account(p) : nullptr,
+                    n ? n : "", end ? end : "");
+
+  context.count += timelog.clock_out(event);
+}
+
+#endif // TIMELOG_SUPPORT
+
+/*--- Legacy Single-Character Directives ---*/
+
+void instance_t::default_commodity_directive(char* line) {
+  // Parse with PARSE_APPLY_STYLE_TO_BARE so that a bare D directive
+  // like "D 1.000,00" (no commodity symbol) transfers its format
+  // (thousands separator, decimal comma) and precision to
+  // null_commodity.  This makes subsequent bare amounts display with
+  // the same format (an earlier report).
+  amount_t amt;
+  std::istringstream stream(skip_ws(line + 1));
+  (void)amt.parse(stream, PARSE_APPLY_STYLE_TO_BARE);
+  VERIFY(amt.valid());
+  commodity_pool_t::current_pool->default_commodity = &amt.commodity();
+  amt.commodity().add_flags(COMMODITY_KNOWN);
+  // Set COMMODITY_STYLE_NO_MIGRATE to lock the format and prevent
+  // observational formatting from overriding it (an earlier report).  When
+  // the directive is bare, amt.commodity() returns null_commodity, so
+  // this also locks null_commodity's newly-installed style.
+  amt.commodity().add_flags(COMMODITY_STYLE_NO_MIGRATE);
+}
+
+void instance_t::default_account_directive(char* line) {
+  context.journal->bucket =
+      context.journal->register_account(skip_ws(line), nullptr, top_account());
+  context.journal->bucket->add_flags(ACCOUNT_KNOWN);
+}
+
+void instance_t::price_conversion_directive(char* line) {
+  if (char* p = std::strchr(line + 1, '=')) {
+    *p++ = '\0';
+
+    // Parse the larger and smaller amounts to register a price in the
+    // commodity history graph, so that -X (--exchange) can use
+    // C-directive rates.  Only journal-level C directives get this
+    // treatment; built-in unit conversions (e.g. hours/minutes) do not.
+    amount_t larger, smaller;
+    (void)larger.parse(line + 1, PARSE_NO_REDUCE);
+    (void)smaller.parse(p, PARSE_NO_REDUCE);
+    if (larger.commodity() && smaller.commodity()) {
+      amount_t per_unit_price(smaller);
+      per_unit_price /= larger.number();
+      larger.commodity().add_price(datetime_t(date_t(1970, 1, 1)), per_unit_price, true);
+    }
+
+    amount_t::parse_conversion(line + 1, p);
+  }
+}
+
+void instance_t::price_xact_directive(char* line) {
+  std::optional<std::pair<commodity_t*, price_point_t>> point =
+      commodity_pool_t::current_pool->parse_price_directive(skip_ws(line + 1));
+  if (!point)
+    throw parse_error(_("Pricing entry failed to parse"));
+}
+
+void instance_t::nomarket_directive(char* line) {
+  char* p = skip_ws(line + 1);
+  string symbol; // NOLINT(bugprone-unused-local-non-trivial-variable)
+  commodity_t::parse_symbol(p, symbol);
+
+  if (commodity_t* commodity = commodity_pool_t::current_pool->find_or_create(symbol))
+    commodity->add_flags(COMMODITY_NOMARKET | COMMODITY_KNOWN);
+}
+
+/*--- File and Option Directives ---*/
+
+void instance_t::option_directive(char* line) {
+  // Check if this is a short option (single dash) vs long option (double dash)
+  if (line[0] == '-' && line[1] != '-') {
+    // Short options are not supported in configuration files
+    throw_(option_error, _("Short options (e.g., -S) are not supported in configuration files. "
+                           "Please use long options (e.g., --sort) instead"));
+  }
+
+  char* p = next_element(line);
+  if (!p) {
+    p = std::strchr(line, '=');
+    if (p)
+      *p++ = '\0';
+  }
+
+  // Strip outer quotes and process escape sequences in the option value.
+  // Double-quoted strings: process only \" -> " and \\ -> \ (leave all other
+  // escape sequences such as \n and \t for the format parser).
+  // Single-quoted strings: strip quotes with no escape processing at all.
+  string unquoted;
+  if (p && *p == '"') {
+    const char* s = p + 1;
+    while (*s && *s != '"') {
+      if (*s == '\\' && (*(s + 1) == '"' || *(s + 1) == '\\')) {
+        unquoted += *(s + 1);
+        s += 2;
+      } else {
+        unquoted += *s++;
+      }
+    }
+    p = const_cast<char*>(unquoted.c_str());
+  } else if (p && *p == '\'') {
+    const char* s = p + 1;
+    while (*s && *s != '\'')
+      unquoted += *s++;
+    p = const_cast<char*>(unquoted.c_str());
+  }
+
+  if (!process_option(context.pathname.string(), line + 2, *context.scope, p, line))
+    throw_(option_error, _f("Illegal option --%1%") % (line + 2));
+}
+
+namespace {
+
+/// Recursively expand a glob path by walking its components.
+///
+/// For each component we enumerate the current base directory and match
+/// entries against the component interpreted as a shell glob.  Using
+/// `mask_t::assign_glob` (which is case-sensitive) rather than a direct
+/// filesystem lookup ensures that `include FOO.dat` does not silently
+/// match a differently-cased `foo.dat` on case-insensitive filesystems
+/// (an earlier report).  Matched entries drive the next level of recursion;
+/// the final component contributes regular files to @p results.
+///
+/// This allows patterns with glob metacharacters in any component --
+/// not just the filename -- to match across multiple directory levels
+/// (an earlier report).
+void expand_glob_path(const path& base, const std::vector<path>& components, std::size_t index,
+                      std::vector<path>& results) {
+  if (index == components.size())
+    return;
+
+  if (!exists(base) || !is_directory(base))
+    return;
+
+  const string comp = components[index].string();
+  mask_t glob;
+  glob.assign_glob('^' + comp + '$');
+
+  std::vector<path> sorted_entries;
+  std::copy(std::filesystem::directory_iterator(base), std::filesystem::directory_iterator(),
+            std::back_inserter(sorted_entries));
+  std::sort(sorted_entries.begin(), sorted_entries.end());
+
+  const bool is_last = (index + 1 == components.size());
+
+  for (const path& entry : sorted_entries) {
+    string name = entry.filename().string();
+    if (!utf8::is_valid(name.begin(), name.end())) {
+      DEBUG("textual.include", "Skipping file with invalid UTF-8 name: " << name);
+      continue;
+    }
+    if (!glob.match(name))
+      continue;
+
+    if (is_last) {
+      if (is_regular_file(entry))
+        results.push_back(entry);
+    } else if (is_directory(entry)) {
+      expand_glob_path(entry, components, index + 1, results);
+    }
+  }
+}
+
+/// Split @p filename into a starting @p base directory and the list of
+/// remaining path components that may contain glob metacharacters.
+///
+/// For absolute paths the base is the root path (e.g. `/`); for relative
+/// paths the base is the current directory so that enumeration works when
+/// the first component is itself a glob.
+void split_glob_path(const path& filename, path& base, std::vector<path>& components) {
+  if (filename.has_root_path()) {
+    base = filename.root_path();
+    for (const path& c : filename.relative_path())
+      components.push_back(c);
+  } else {
+    base = path(".");
+    for (const path& c : filename)
+      components.push_back(c);
+  }
+}
+
+} // namespace
+
+/**
+ * @brief Process an `include` directive.
+ *
+ * The include path may contain shell glob wildcards in any path
+ * component, not just the filename -- wildcards in parent directory
+ * components are expanded as well, so a single directive can match
+ * files across multiple directory levels.  Paths are resolved relative
+ * to the directory of the current file.  Recursive includes are
+ * detected and skipped; a hard depth limit of 100 prevents runaway
+ * include chains.
+ *
+ * For each matched file, a new instance_t is created and parsed.  The
+ * parent file's year/epoch state is saved and restored after the
+ * include so that `year` directives in included files do not leak back.
+ */
+void instance_t::include_directive(char* line) {
+  int include_depth = 0;
+  for (instance_t* p = parent; p; p = p->parent)
+    ++include_depth;
+  if (include_depth > 100)
+    throw_(parse_error, _("Maximum include depth exceeded (100)"));
+
+  // Strip balanced surrounding quotes (" or ') from the include path so that
+  // both `include "file.abacus"` and `include 'file.abacus'` work as expected.
+  // We also avoid the confusing case where a stray trailing quote (e.g.
+  // `include test.abacus"`) is silently embedded in the filename.
+  {
+    std::size_t line_len = std::strlen(line);
+    if (line_len >= 2 && (line[0] == '"' || line[0] == '\'') && line[line_len - 1] == line[0]) {
+      line[line_len - 1] = '\0';
+      ++line;
+    }
+  }
+
+  path filename;
+
+  DEBUG("textual.include", "include: " << line);
+
+  // Detect absolute paths so they are not joined with the parent directory.
+  // In addition to the POSIX-style leading '/', '\', and '~' checks, we
+  // consult std::filesystem::path::is_absolute() which recognizes Windows
+  // drive-letter paths such as `D:/abacus/main.abacus` (an earlier report).
+  path include_path(line);
+  if (line[0] != '/' && line[0] != '\\' && line[0] != '~' && !include_path.is_absolute()) {
+    DEBUG("textual.include", "received a relative path");
+    DEBUG("textual.include", "parent file path: " << context.pathname);
+    path parent_path = context.pathname.parent_path();
+    if (parent_path.empty()) {
+      filename = context.current_directory / line;
+    } else {
+      filename = parent_path / line;
+      DEBUG("textual.include", "normalized path: " << filename.string());
+    }
+  } else {
+    filename = include_path;
+  }
+
+  filename = resolve_path(filename);
+  DEBUG("textual.include", "resolved path: " << filename.string());
+
+  path base;
+  std::vector<path> components;
+  split_glob_path(filename, base, components);
+
+  std::vector<path> matched_files;
+  expand_glob_path(base, components, 0, matched_files);
+
+  bool files_found = false;
+  for (const path& matched : matched_files) {
+    if (context.pathname == matched) {
+      DEBUG("textual.include", "Avoiding recursive include of: " << matched);
+      continue;
+    }
+
+    journal_t* journal = context.journal;
+    account_t* master = top_account();
+    scope_t* scope = context.scope;
+    std::size_t& errors = context.errors;
+    std::size_t& count = context.count;
+    std::size_t& sequence = context.sequence;
+
+    DEBUG("textual.include", "Including: " << matched);
+    DEBUG("textual.include", "Master account: " << master->fullname());
+
+    context_stack.push(matched);
+
+    context_stack.get_current().journal = journal;
+    context_stack.get_current().master = master;
+    context_stack.get_current().scope = scope;
+
+    parse_context_t* save_current_context = journal->current_context;
+    journal->current_context = &context_stack.get_current();
+
+    // Save year state so that year/Y directives inside the included
+    // file do not bleed back into the parent file after the include
+    // returns.  This mirrors what end_apply_directive does for the
+    // "apply year" / "end apply year" pair.
+    optional<datetime_t> saved_epoch = epoch;
+    optional<int> saved_year_directive_year = year_directive_year;
+
+    try {
+      instance_t instance(context_stack, context_stack.get_current(), this, no_assertions,
+                          hash_type);
+      instance.apply_stack.push_front(application_t("account", master));
+      instance.parse();
+    } catch (...) {
+      errors += context_stack.get_current().errors;
+      count += context_stack.get_current().count;
+      sequence += context_stack.get_current().sequence;
+
+      epoch = saved_epoch;
+      year_directive_year = saved_year_directive_year;
+
+      journal->current_context = save_current_context;
+      context_stack.pop();
+      throw;
+    }
+
+    epoch = saved_epoch;
+    year_directive_year = saved_year_directive_year;
+
+    errors += context_stack.get_current().errors;
+    count += context_stack.get_current().count;
+    sequence += context_stack.get_current().sequence;
+
+    journal->current_context = save_current_context;
+    context_stack.pop();
+
+    files_found = true;
+  }
+
+  if (!files_found)
+    throw_(std::runtime_error, _f("File to include was not found: %1%") % filename.string());
+}
+
+/*--- Apply / Scope Directives ---*/
+
+void instance_t::apply_directive(char* line) {
+  char* b = next_element(line);
+  string keyword(line);
+  if (!b)
+    throw_(parse_error, _f("Directive 'apply %1%' requires an argument") % keyword);
+  if (keyword == "account")
+    apply_account_directive(b);
+  else if (keyword == "tag")
+    apply_tag_directive(b);
+  else if (keyword == "fixed" || keyword == "rate")
+    apply_rate_directive(b);
+  else if (keyword == "year")
+    apply_year_directive(b, true); // "apply year" uses apply_stack
+}
+
+void instance_t::apply_account_directive(char* line) {
+  if (!line)
+    throw_(parse_error, _("Directive 'apply account' requires an argument"));
+
+  if (account_t* acct = top_account()->find_account(line))
+    apply_stack.push_front(application_t("account", acct));
+  else
+    assert("Failed to create account" == nullptr);
+}
+
+void instance_t::apply_tag_directive(char* line) {
+  if (!line)
+    throw_(parse_error, _("Directive 'apply tag' requires an argument"));
+
+  string tag(trim_ws(line));
+
+  // Register the tag name(s) as known so that --strict mode does not warn
+  // about them.  Using 'apply tag' is an explicit act that declares the tag.
+  // This mirrors what 'tag <name>' does via tag_directive.
+  if (tag.find(':') == string::npos) {
+    // Simple boolean tag (no colon): register it and wrap in colons.
+    context.journal->register_metadata(tag, NULL_VALUE, 0);
+    tag = string(":") + tag + ":";
+  } else if (!tag.empty() && tag.front() == ':') {
+    // ":name1:name2:" format: register each tag name between colons.
+    string inner = tag.substr(1);
+    if (!inner.empty() && inner.back() == ':')
+      inner.pop_back();
+    string::size_type pos = 0;
+    while (pos <= inner.size()) {
+      string::size_type next = inner.find(':', pos);
+      if (next == string::npos)
+        next = inner.size();
+      string name = inner.substr(pos, next - pos);
+      trim(name);
+      if (!name.empty())
+        context.journal->register_metadata(name, NULL_VALUE, 0);
+      pos = next + 1;
+    }
+  } else {
+    // "tagname: value" format: register just the name before the colon.
+    string::size_type colon = tag.find(':');
+    string name = tag.substr(0, colon);
+    trim(name);
+    if (!name.empty())
+      context.journal->register_metadata(name, NULL_VALUE, 0);
+  }
+
+  apply_stack.push_front(application_t("tag", tag));
+}
+
+void instance_t::apply_rate_directive(char* line) {
+  if (!line)
+    throw_(parse_error, _("Directive 'apply fixed/rate' requires an argument"));
+
+  if (std::optional<std::pair<commodity_t*, price_point_t>> price_point =
+          commodity_pool_t::current_pool->parse_price_directive(trim_ws(line), true, true)) {
+    apply_stack.push_front(
+        application_t("fixed", fixed_rate_t(price_point->first, price_point->second.price)));
+  } else {
+    throw_(std::runtime_error, _("Error in fixed directive"));
+  }
+}
+
+void instance_t::apply_year_directive(char* line, bool use_apply_stack) {
+  if (!line)
+    throw_(parse_error, _("Directive 'apply year' requires an argument"));
+
+  try {
+    unsigned short year(lexical_cast<unsigned short>(skip_ws(line)));
+    if (use_apply_stack) {
+      // Used for "apply year" which needs "end apply"
+      application_t entry("year", epoch);
+      entry.saved_year_directive = year_directive_year;
+      apply_stack.push_front(entry);
+    }
+    // Otherwise for plain "year" directive, don't use apply_stack - it's a permanent change
+    DEBUG("times.epoch", "Setting current year to " << year);
+
+    // Track the year directive separately
+    year_directive_year = year;
+
+    // Only set epoch if it's not already set (e.g., by --now)
+    if (!epoch) {
+      // This must be set to the last day of the year, otherwise partial
+      // dates like "11/01" will refer to last year's November, not the
+      // current year.
+      epoch = datetime_t(date_t(year, 12, 31));
+    }
+  } catch (bad_lexical_cast&) { // NOLINT(bugprone-empty-catch)
+    throw_(parse_error, _f("Argument '%1%' not a valid year") % skip_ws(line));
+  }
+}
+
+void instance_t::end_apply_directive(char* kind) {
+  char* b = kind ? next_element(kind) : nullptr;
+  string name(b ? b : "");
+
+  if (apply_stack.size() <= 1) {
+    if (name.empty()) {
+      throw_(std::runtime_error,
+             _("'end' or 'end apply' found, but no enclosing 'apply' directive"));
+    } else {
+      throw_(std::runtime_error,
+             _f("'end apply %1%' found, but no enclosing 'apply' directive") % name);
+    }
+  }
+
+  if (!name.empty() && name != apply_stack.front().label)
+    throw_(std::runtime_error,
+           _f("'end apply %1%' directive does not match 'apply %2%' directive") % name %
+               apply_stack.front().label);
+
+  if (std::holds_alternative<boost::optional<datetime_t>>(apply_stack.front().value)) {
+    epoch = std::get<boost::optional<datetime_t>>(apply_stack.front().value);
+    year_directive_year = apply_stack.front().saved_year_directive;
+  }
+
+  apply_stack.pop_front();
+}
+
+/*--- Account Directives ---*/
+
+void instance_t::account_directive(char* line) {
+  account_directive_body(line, top_account(), 0);
+}
+
+void instance_t::account_directive_body(char* line, account_t* parent, std::size_t outer_indent) {
+  std::istream::pos_type beg_pos = context.line_beg_pos;
+  std::size_t beg_linenum = context.linenum;
+
+  char* p = skip_ws(line);
+  account_t* account = context.journal->register_account(p, nullptr, parent);
+  account->add_flags(ACCOUNT_KNOWN);
+  unique_ptr<auto_xact_t> ae;
+
+  while (true) {
+    std::size_t next_indent = peek_line_indent();
+    if (next_indent == 0 || next_indent <= outer_indent)
+      break;
+
+    read_line(line);
+    char* q = skip_ws(line);
+    if (!*q)
+      break;
+
+    // A comment line under an account directive (e.g.
+    // `    ; Contribution: 12.97 EUR`) carries metadata tags for the
+    // account rather than a sub-directive.  Parsing it through
+    // account_t::parse_tags makes the `:tag:` and `Key: value` forms
+    // available to balance-format expressions such as
+    // `%(tag("Contribution"))` (an earlier report).
+    if (*q == ';' || *q == '#' || *q == '*' || *q == '|') {
+      char* body = skip_ws(q + 1);
+      account->parse_tags(body, *context.scope, true);
+      continue;
+    }
+
+    char* b = next_element(q);
+    string keyword(q);
+    // Ensure there's an argument for the directives that need one.
+    if (!b && keyword != "default")
+      throw_(parse_error, _f("Account directive '%1%' requires an argument") % keyword);
+
+    if (keyword == "alias") {
+      account_alias_directive(account, b);
+    } else if (keyword == "payee") {
+      account_payee_directive(account, b);
+    } else if (keyword == "value") {
+      account_value_directive(account, b);
+    } else if (keyword == "default") {
+      account_default_directive(account);
+    } else if (keyword == "account") {
+      // Nested account declaration (an earlier report): register a child account
+      // using the enclosing account as its parent, avoiding the need to
+      // repeat the full colon-separated path.
+      account_directive_body(b, account, next_indent);
+    } else if (keyword == "assert" || keyword == "check") {
+      keep_details_t keeper(true, true, true);
+      string safe_name = account->fullname();
+      boost::replace_all(safe_name, "\\", "\\\\");
+      boost::replace_all(safe_name, "\"", "\\\"");
+      expr_t expr(string("account == \"") + safe_name + "\"");
+      predicate_t pred(expr.get_op(), keeper);
+
+      if (!ae.get()) {
+        ae.reset(new auto_xact_t(pred));
+
+        ae->pos = position_t();
+        ae->pos->pathname = context.pathname_ref;
+        ae->pos->beg_pos = beg_pos;
+        ae->pos->beg_line = beg_linenum;
+        ae->pos->sequence = context.sequence++;
+        ae->check_exprs = expr_t::check_expr_list();
+      }
+
+      ae->check_exprs->push_back(expr_t::check_expr_pair(
+          expr_t(b), keyword == "assert" ? expr_t::EXPR_ASSERTION : expr_t::EXPR_CHECK));
+    } else if (keyword == "eval" || keyword == "expr") {
+      // jww (2012-02-27): Make account into symbol scopes so that this
+      // can be used to override definitions within the account.
+      bind_scope_t bound_scope(*context.scope, *account);
+      expr_t(b).calc(bound_scope);
+    } else if (keyword == "note") {
+      account->note = b;
+    }
+  }
+
+  if (ae.get()) {
+    ae->journal = context.journal;
+    ae->pos->end_pos = in.tellg();
+    ae->pos->end_line = context.linenum;
+    // Mark this auto_xact as scoped to `account` and index it so that
+    // journal_t::extend_xact() can dispatch it via O(1) account lookup
+    // rather than scanning every auto_xact for every posting.  See an earlier report.
+    ae->scoped_to_account = account;
+    auto_xact_t* ae_ptr = ae.get();
+    context.journal->auto_xacts.push_back(std::move(ae));
+    context.journal->account_check_xacts[account].push_back(ae_ptr);
+  }
+}
+
+void instance_t::account_alias_directive(account_t* account, string alias) {
+  // Once we have an alias name (alias) and the target account
+  // (account), add a reference to the account in the `account_aliases'
+  // map, which is used by the post parser to resolve alias references.
+  trim(alias);
+  // Ensure that no alias like "alias Foo=Foo" is registered.
+  if (alias == account->fullname()) {
+    throw_(parse_error, _f("Illegal alias %1%=%2%") % alias % account->fullname());
+  }
+  auto [iter, inserted] =
+      context.journal->account_aliases.insert(accounts_map::value_type(alias, account));
+  if (!inserted)
+    iter->second = account;
+}
+
+void instance_t::alias_directive(char* line) {
+  if (char* e = std::strchr(line, '=')) {
+    char* z = e - 1;
+    while (std::isspace(static_cast<unsigned char>(*z)))
+      *z-- = '\0';
+    *e++ = '\0';
+    e = skip_ws(e);
+
+    account_t* account = top_account()->find_account(e);
+    account->add_flags(ACCOUNT_KNOWN);
+    account_alias_directive(account, line);
+  }
+}
+
+void instance_t::account_payee_directive(account_t* account, string payee) {
+  trim(payee);
+  context.journal->payees_for_unknown_accounts.push_back(account_mapping_t(mask_t(payee), account));
+}
+
+void instance_t::account_default_directive(account_t* account) {
+  context.journal->bucket = account;
+}
+
+void instance_t::account_value_directive(account_t* account, const string& expr_str) {
+  account->value_expr = expr_t(expr_str);
+}
+
+/*--- Payee Directives ---*/
+
+void instance_t::payee_directive(char* line) {
+  string payee = context.journal->register_payee(line);
+
+  while (peek_whitespace_line()) {
+    read_line(line);
+    char* p = skip_ws(line);
+    if (!*p)
+      break;
+
+    char* b = next_element(p);
+    string keyword(p);
+    if (!b)
+      throw_(parse_error, _f("Payee directive '%1%' requires an argument") % keyword);
+
+    if (keyword == "alias")
+      payee_alias_directive(payee, b);
+    else if (keyword == "uuid")
+      payee_uuid_directive(payee, b);
+  }
+}
+
+void instance_t::payee_alias_directive(const string& payee, string alias) {
+  trim(alias);
+  context.journal->payee_alias_mappings.push_back(payee_alias_mapping_t(mask_t(alias), payee));
+}
+
+void instance_t::payee_uuid_directive(const string& payee, string uuid) {
+  trim(uuid);
+  context.journal->payee_uuid_mappings[uuid] = payee;
+}
+
+void instance_t::payee_rewrite_directive(char* line) {
+  // Format: payee-rewrite PATTERN   REPLACEMENT
+  // The pattern and replacement are separated by two spaces or a tab.
+  char* p = skip_ws(line);
+  char* repl = next_element(p, true);
+  if (!repl)
+    throw_(parse_error, _("payee-rewrite directive requires a pattern and a replacement"));
+  string pattern(p);
+  trim(pattern);
+  string replacement(repl);
+  trim(replacement);
+  context.journal->payee_rewrite_mappings.push_back(
+      payee_rewrite_mapping_t(mask_t(pattern), replacement));
+}
+
+void instance_t::account_rewrite_directive(char* line) {
+  // Format: account-rewrite PATTERN   REPLACEMENT
+  // The pattern and replacement are separated by two spaces or a tab.
+  char* p = skip_ws(line);
+  char* repl = next_element(p, true);
+  if (!repl)
+    throw_(parse_error, _("account-rewrite directive requires a pattern and a replacement"));
+  string pattern(p);
+  trim(pattern);
+  string replacement(repl);
+  trim(replacement);
+  context.journal->account_rewrite_mappings.push_back(
+      account_rewrite_mapping_t(mask_t(pattern), replacement));
+}
+
+/*--- Commodity Directives ---*/
+
+void instance_t::commodity_directive(char* line) {
+  char* p = skip_ws(line);
+  string symbol; // NOLINT(bugprone-unused-local-non-trivial-variable)
+  commodity_t::parse_symbol(p, symbol);
+
+  if (commodity_t* commodity = commodity_pool_t::current_pool->find_or_create(symbol)) {
+    context.journal->register_commodity(*commodity, 0);
+
+    while (peek_whitespace_line()) {
+      read_line(line);
+      char* q = skip_ws(line);
+      if (!*q)
+        break;
+
+      char* b = next_element(q);
+      string keyword(q);
+      // Ensure there's an argument for the directives that need one.
+      if (!b && keyword != "nomarket" && keyword != "default")
+        throw_(parse_error, _f("Commodity directive '%1%' requires an argument") % keyword);
+
+      if (keyword == "alias")
+        commodity_alias_directive(*commodity, b);
+      else if (keyword == "value")
+        commodity_value_directive(*commodity, b);
+      else if (keyword == "format")
+        commodity_format_directive(*commodity, b);
+      else if (keyword == "nomarket")
+        commodity_nomarket_directive(*commodity);
+      else if (keyword == "default")
+        commodity_default_directive(*commodity);
+      else if (keyword == "note")
+        commodity->set_note(string(b));
+    }
+  }
+}
+
+void instance_t::commodity_alias_directive(commodity_t& comm, string alias) {
+  trim(alias);
+  // Strip surrounding quotes if present, matching how commodity names are parsed
+  if (alias.length() > 2 && alias[0] == '"' && alias[alias.length() - 1] == '"')
+    alias = alias.substr(1, alias.length() - 2);
+  commodity_pool_t::current_pool->alias(alias, comm);
+}
+
+void instance_t::commodity_value_directive(commodity_t& comm, const string& expr_str) {
+  comm.set_value_expr(expr_t(expr_str));
+}
+
+void instance_t::commodity_format_directive(commodity_t& comm, string format) {
+  // jww (2012-02-27): A format specified this way should turn off
+  // observational formatting.
+  trim(format);
+  amount_t amt;
+  std::istringstream in(format);
+  (void)amt.parse(in, PARSE_NO_REDUCE);
+  string trailing;
+  if (in >> trailing)
+    throw_(parse_error,
+           _f("unexpected characters '%1%' after commodity symbol in format directive") % trailing);
+  if (amt.commodity() != comm)
+    throw_(parse_error,
+           _f("commodity directive symbol %1% and format directive symbol %2% should be the same") %
+               comm.symbol() % amt.commodity().symbol());
+  // Explicitly set the precision from the format directive. The parse() call
+  // above only updates precision when the new precision is greater, but a
+  // format directive should be authoritative and set the exact precision.
+  amt.commodity().set_precision(amt.precision());
+  amt.commodity().add_flags(COMMODITY_STYLE_NO_MIGRATE);
+  VERIFY(amt.valid());
+}
+
+void instance_t::commodity_nomarket_directive(commodity_t& comm) {
+  comm.add_flags(COMMODITY_NOMARKET);
+}
+
+void instance_t::commodity_default_directive(commodity_t& comm) {
+  commodity_pool_t::current_pool->default_commodity = &comm;
+}
+
+/*--- Tag Directive ---*/
+
+void instance_t::tag_directive(char* line) {
+  char* p = skip_ws(line);
+  context.journal->register_metadata(p, NULL_VALUE, 0);
+
+  while (peek_whitespace_line()) {
+    read_line(line);
+    char* q = skip_ws(line);
+    if (!*q)
+      break;
+
+    char* b = next_element(q);
+    string keyword(q);
+    if (keyword == "assert" || keyword == "check") {
+      context.journal->tag_check_exprs.insert(tag_check_exprs_map::value_type(
+          string(p), expr_t::check_expr_pair(expr_t(b), keyword == "assert" ? expr_t::EXPR_ASSERTION
+                                                                            : expr_t::EXPR_CHECK)));
+    }
+  }
+}
+
+/*--- Expression and Assertion Directives ---*/
+
+void instance_t::eval_directive(char* line) {
+  expr_t expr(line);
+  expr.calc(*context.scope);
+}
+
+void instance_t::assert_directive(char* line) {
+  // Invalidate cached family totals so the assertion evaluates against
+  // the current journal state.  Without this, a repeated expression
+  // such as account("X").total returns a stale cached value (an earlier report).
+  context.journal->master->clear_display_state();
+
+  expr_t expr(line);
+  if (!expr.calc(*context.scope).to_boolean())
+    throw_(parse_error, _f("Assertion failed: %1%") % line);
+}
+
+void instance_t::check_directive(char* line) {
+  context.journal->master->clear_display_state();
+
+  expr_t expr(line);
+  if (!expr.calc(*context.scope).to_boolean())
+    context.warning(_f("Check failed: %1%") % line);
+}
+
+void instance_t::value_directive(char* line) {
+  context.journal->value_expr = expr_t(line);
+}
+
+/*--- Comment / Test Block Directive ---*/
+
+void instance_t::comment_directive(char* line) {
+  while (in.good() && !in.eof()) {
+    if (read_line(line) > 0) {
+      std::string buf(line); // NOLINT(bugprone-unused-local-non-trivial-variable)
+      if (starts_with(buf, "end comment") || starts_with(buf, "end test"))
+        break;
+    }
+  }
+}
+
+/*--- Python Directives ---*/
+
+#if HAVE_BOOST_PYTHON
+
+void instance_t::import_directive(char* line) {
+  string module_name(line);
+  trim(module_name);
+  python_session->import_option(module_name);
+}
+
+void instance_t::python_directive(char* line) {
+  std::ostringstream script;
+
+  if (line)
+    script << skip_ws(line) << '\n';
+
+  std::size_t indent = 0;
+
+  while (peek_whitespace_line() || peek_blank_line()) {
+    if (read_line(line) > 0) {
+      if (!indent) {
+        const char* p = line;
+        while (*p && std::isspace(static_cast<unsigned char>(*p))) {
+          ++indent;
+          ++p;
+        }
+      }
+
+      const char* p = line;
+      for (std::size_t i = 0; i < indent; i++) {
+        if (std::isspace(static_cast<unsigned char>(*p)))
+          ++p;
+        else
+          break;
+      }
+
+      if (*p)
+        script << p << '\n';
+    }
+  }
+
+  if (!python_session->is_initialized)
+    python_session->initialize();
+
+  python_session->main_module->define_global(
+      "journal", boost::python::object(boost::python::ptr(context.journal)));
+  python_session->eval(script.str(), python_interpreter_t::PY_EVAL_MULTI);
+}
+
+#else
+
+void instance_t::import_directive(char*) {
+  throw_(parse_error, _("'import' directive seen, but Python support is missing"));
+}
+
+void instance_t::python_directive(char*) {
+  throw_(parse_error, _("'python' directive seen, but Python support is missing"));
+}
+
+#endif // HAVE_BOOST_PYTHON
+
+/*--- General Directive Dispatch ---*/
+
+/**
+ * @brief Main dispatch table for word-based directives.
+ *
+ * The first character of the directive keyword is used as a fast switch
+ * to narrow down candidates, then a full string comparison selects the
+ * handler.  If no built-in directive matches, the method falls through
+ * to a symbol lookup so that user-defined directives (registered via
+ * Python or the expression engine) can be invoked.
+ *
+ * @return true if a directive was handled, false otherwise.
+ */
+bool instance_t::general_directive(char* line) {
+  std::string buf(line); // NOLINT(bugprone-unused-local-non-trivial-variable)
+
+  char* p = &buf[0];
+  char* arg = next_element(&buf[0]);
+
+  if (*p == '@' || *p == '!')
+    p++;
+
+  // Ensure there's an argument for all directives that need one.
+  if (!arg && std::strcmp(p, "comment") != 0 && std::strcmp(p, "end") != 0 &&
+      std::strcmp(p, "python") != 0 && std::strcmp(p, "test") != 0 && *p != 'Y') {
+    throw_(parse_error, _f("Directive '%1%' requires an argument") % p);
+  }
+
+  switch (*p) {
+  case 'a':
+    if (std::strcmp(p, "account") == 0) {
+      account_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "account-rewrite") == 0) {
+      account_rewrite_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "alias") == 0) {
+      alias_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "apply") == 0) {
+      apply_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "assert") == 0) {
+      assert_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'b':
+    if (std::strcmp(p, "bucket") == 0) {
+      default_account_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'c':
+    if (std::strcmp(p, "check") == 0) {
+      check_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "comment") == 0) {
+      comment_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "commodity") == 0) {
+      commodity_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'd':
+    if (std::strcmp(p, "def") == 0 || std::strcmp(p, "define") == 0) {
+      eval_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'e':
+    if (std::strcmp(p, "end") == 0) {
+      end_apply_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "expr") == 0 || std::strcmp(p, "eval") == 0) {
+      eval_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'i':
+    if (std::strcmp(p, "include") == 0) {
+      include_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "import") == 0) {
+      import_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'p':
+    if (std::strcmp(p, "payee") == 0) {
+      payee_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "payee-rewrite") == 0) {
+      payee_rewrite_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "python") == 0) {
+      python_directive(arg);
+      return true;
+    }
+    break;
+
+  case 't':
+    if (std::strcmp(p, "tag") == 0) {
+      tag_directive(arg);
+      return true;
+    } else if (std::strcmp(p, "test") == 0) {
+      comment_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'v':
+    if (std::strcmp(p, "value") == 0) {
+      value_directive(arg);
+      return true;
+    }
+    break;
+
+  case 'y':
+    if (std::strcmp(p, "year") == 0) {
+      apply_year_directive(arg);
+      return true;
+    }
+    break;
+
+  default:
+    break;
+  }
+
+  if (expr_t::ptr_op_t op = lookup(symbol_t::DIRECTIVE, p)) {
+    call_scope_t args(*this);
+    args.push_back(string_value(p));
+    op->as_function()(args);
+    return true;
+  }
+
+  return false;
+}
+
+} // namespace abacus

@@ -1,0 +1,8 @@
+@set Abacus_VERSION_MAJOR @Abacus_VERSION_MAJOR@
+@set Abacus_VERSION_MINOR @Abacus_VERSION_MINOR@
+@set Abacus_VERSION_PATCH @Abacus_VERSION_PATCH@
+@set Abacus_VERSION_PRERELEASE @Abacus_VERSION_PRERELEASE@
+@set Abacus_VERSION_DATE @Abacus_VERSION_DATE@
+
+@set VERSION @value{Abacus_VERSION_MAJOR}.@value{Abacus_VERSION_MINOR}.@value{Abacus_VERSION_PATCH}@value{Abacus_VERSION_PRERELEASE}
+

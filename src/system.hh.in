@@ -1,0 +1,178 @@
+/**
+ * @addtogroup util
+ *
+ * @file   system.hh
+ *
+ * @brief  All system headers needed by Abacus.
+ *
+ * These are collected here so that a pre-compiled header can be made.
+ * None of these header files (with the exception of acconf.h, when
+ * configure is re-run) are expected to change.
+ */
+#pragma once
+
+//#warning("Loading system.hh.  This should occur only once!")
+
+/*------------------------------------------------------------------------*/
+/* Application configuration                                              */
+/*------------------------------------------------------------------------*/
+
+#cmakedefine01 HAVE_GETTEXT
+
+#cmakedefine01 HAVE_EDIT
+#cmakedefine01 HAVE_READLINE
+#cmakedefine01 HAVE_GETPWUID
+#cmakedefine01 HAVE_GETPWNAM
+#cmakedefine01 HAVE_IOCTL
+#cmakedefine01 HAVE_ISATTY
+
+#cmakedefine01 HAVE_UNIX_PIPES
+
+#cmakedefine01 HAVE_BOOST_PYTHON
+#cmakedefine01 HAVE_GPGME
+#cmakedefine01 HAVE_BOOST_REGEX_UNICODE
+#cmakedefine01 HAVE_BOOST_NOWIDE
+
+/*------------------------------------------------------------------------*/
+/* System includes                                                        */
+/*------------------------------------------------------------------------*/
+
+// Define NOMINMAX and WIN32_LEAN_AND_MEAN before any includes on Windows to
+// prevent min/max macro conflicts and reduce header bloat.
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+
+#include "utf8.h"
+
+#include <algorithm>
+#include <exception>
+#include <typeinfo>
+#include <stdexcept>
+#include <iostream>
+#include <streambuf>
+#include <iomanip>
+#include <fstream>
+#include <sstream>
+#include <iterator>
+#include <list>
+#include <map>
+#include <unordered_map>
+#include <memory>
+#include <any>
+#include <new>
+#include <optional>
+#include <variant>
+#include <set>
+#include <stack>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <variant>
+#include <vector>
+
+#include <cctype>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <cstddef> /* needed for gcc 4.9 */
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include <io.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <windows.h>
+// ENABLE_VIRTUAL_TERMINAL_PROCESSING was introduced in Windows 10 SDK 10.0.10586.
+// Provide a fallback definition for older SDKs so the code compiles but the
+// SetConsoleMode call will simply return false on older Windows versions.
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#endif
+#else
+#include <unistd.h>
+#endif
+
+#if HAVE_GETPWUID || HAVE_GETPWNAM
+#include <pwd.h>
+#endif
+
+#if HAVE_IOCTL
+#include <sys/ioctl.h>
+#endif
+
+#if HAVE_UNIX_PIPES
+#include <sys/types.h>
+#include <sys/wait.h>
+#endif
+
+#if HAVE_GETTEXT
+#include <libintl.h>
+#define _(str) gettext(str)
+#else
+#define _(str) str
+#endif
+#define _f(str) boost::format(_(str))
+
+#include <gmp.h>
+#include <mpfr.h>
+
+#include <boost/algorithm/string.hpp>
+#include <boost/bind/bind.hpp>
+#include <boost/cast.hpp>
+#include <boost/current_function.hpp>
+
+#include <boost/date_time/posix_time/posix_time.hpp>
+#include <boost/date_time/posix_time/posix_time_io.hpp>
+#include <boost/date_time/gregorian/gregorian_io.hpp>
+
+#include <filesystem>
+
+#include <boost/format.hpp>
+#include <boost/function.hpp>
+
+#include <boost/intrusive_ptr.hpp>
+
+#include <boost/iostreams/stream.hpp>
+#include <boost/iostreams/write.hpp>
+
+#include <boost/iterator/iterator_facade.hpp>
+#include <boost/iterator/transform_iterator.hpp>
+
+#include <boost/lexical_cast.hpp>
+#include <boost/operators.hpp>
+#include <boost/optional.hpp>
+#include <boost/ptr_container/ptr_list.hpp>
+
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
+
+// jww (2012-05-20): This must be included before Boost.Regex
+#include <boost/xpressive/xpressive_static.hpp>
+
+#if HAVE_BOOST_REGEX_UNICODE
+#include <boost/regex/icu.hpp>
+#else
+#include <boost/regex.hpp>
+#endif // HAVE_BOOST_REGEX_UNICODE
+
+#include <boost/tuple/tuple.hpp>
+#include <boost/tuple/tuple_comparison.hpp>
+
+#include <boost/version.hpp>
+
+#include <boost/ptr_container/ptr_deque.hpp>
+
+#if HAVE_BOOST_PYTHON
+#include <boost/python.hpp>
+#include <boost/python/detail/wrap_python.hpp>
+#include <boost/python/module_init.hpp>
+#include <boost/python/suite/indexing/vector_indexing_suite.hpp>
+#include <boost/iterator/indirect_iterator.hpp>
+#endif // HAVE_BOOST_PYTHON

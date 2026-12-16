@@ -1,0 +1,41 @@
+/**
+ * @addtogroup util
+ *
+ * @file   abacus.hh
+ */
+#pragma once
+
+#include <system.hh>
+
+#define Abacus_VERSION_MAJOR     @Abacus_VERSION_MAJOR@
+#define Abacus_VERSION_MINOR     @Abacus_VERSION_MINOR@
+#define Abacus_VERSION_PATCH     @Abacus_VERSION_PATCH@
+#define Abacus_VERSION_PRERELEASE "@Abacus_VERSION_PRERELEASE@"
+#define Abacus_VERSION_DATE      "@Abacus_VERSION_DATE@"
+#define Abacus_VERSION           "@Abacus_VERSION_MAJOR@.@Abacus_VERSION_MINOR@.@Abacus_VERSION_PATCH@"
+#define Abacus_BUILD_TYPE        "@Abacus_BUILD_TYPE@"
+
+/**
+ * @name Default values
+ */
+/*@{*/
+
+#cmakedefine01 DEBUG_MODE
+#cmakedefine01 NO_ASSERTS
+
+#if DEBUG_MODE
+#define DEBUG_ON    1
+#define VERIFY_ON   1
+#define TRACING_ON  1
+#elif NO_ASSERTS
+#define DEBUG_ON    0
+#define VERIFY_ON   0
+#define TRACING_ON  0
+#else
+#define DEBUG_ON    0
+#define VERIFY_ON   0
+#define TRACING_ON  1           // use --trace X to enable
+#endif
+
+/*@}*/
+

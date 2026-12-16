@@ -1,0 +1,2591 @@
+/**
+ * @file   filters.cc
+ *
+ * @ingroup report
+ *
+ * @brief Implementations of the filter handlers declared in filters.h.
+ *
+ * Each filter in the posting pipeline implements operator()(post_t&) to
+ * process incoming postings and flush() to emit accumulated results.
+ * This file is organized by filter category, matching the inventory in
+ * the filters.h module documentation.
+ */
+
+#include <system.hh>
+#include <utility>
+
+#include "filters.h"
+#include "iterators.h"
+#include "journal.h"
+#include "report.h"
+#include "compare.h"
+#include "pool.h"
+
+namespace abacus {
+
+/*--- Collection and Splitting ---*/
+
+/// Print a group title to the output handler (unless --no-titles is active).
+void post_splitter::print_title(const value_t& val) {
+  if (!report.HANDLED(no_titles)) {
+    std::ostringstream buf;
+    val.print(buf);
+    post_chain->title(buf.str());
+  }
+}
+
+/**
+ * Flush all accumulated groups through the post_chain.
+ *
+ * For each group (keyed by group_by_expr result), the preflush callback is
+ * invoked (typically to print a title), then all postings in the group are
+ * forwarded through the post_chain, which is flushed and optionally cleared
+ * (unless --group-by-cumulative is active, which preserves running totals
+ * across groups).
+ *
+ * The postflush callback runs before post_chain->clear() so that an
+ * accounts-report flusher can walk the account tree while any temporary
+ * postings created by transfer_details (--payee, --account, --date) are
+ * still attached to their accounts.  Calling clear() first would remove
+ * those temps via temporaries_t::clear(), leaving the account totals
+ * at zero for the group (an earlier report).
+ */
+void post_splitter::flush() {
+  bool cumulative = report.HANDLED(group_by_cumulative);
+
+  for (value_to_posts_map::value_type& pair : posts_map) {
+    preflush_func(pair.first);
+
+    for (post_t* post : pair.second)
+      (*post_chain)(*post);
+
+    post_chain->flush();
+
+    if (postflush_func)
+      (*postflush_func)(pair.first);
+
+    // In cumulative mode, don't clear the chain state between groups
+    // so that account totals accumulate across groups.
+    if (!cumulative)
+      post_chain->clear();
+  }
+}
+
+/// Evaluate group_by_expr and insert the posting into the appropriate bucket.
+void post_splitter::operator()(post_t& post) {
+  bind_scope_t bound_scope(report, post);
+  value_t result(group_by_expr.calc(bound_scope));
+
+  if (!result.is_null()) {
+    value_to_posts_map::iterator i = posts_map.find(result);
+    if (i != posts_map.end()) {
+      (*i).second.push_back(&post);
+    } else {
+      std::pair<value_to_posts_map::iterator, bool> inserted =
+          posts_map.insert(value_to_posts_map::value_type(result, posts_list()));
+      assert(inserted.second);
+      (*inserted.first).second.push_back(&post);
+    }
+  }
+}
+
+/*--- Truncation ---*/
+
+/**
+ * Flush accumulated postings, forwarding only those within the head/tail
+ * window.
+ *
+ * First counts the total number of distinct transactions, then iterates
+ * through all accumulated postings.  A posting is forwarded if its
+ * transaction index falls within the head_count window from the start
+ * and/or the tail_count window from the end.  Negative counts invert
+ * the selection (e.g., head_count=-2 skips the first 2 transactions).
+ */
+void truncate_xacts::flush() {
+  if (!posts.size())
+    return;
+
+  xact_t* xact = (*posts.begin())->xact;
+
+  int l = 0;
+  for (post_t* post : posts)
+    if (xact != post->xact) {
+      l++;
+      xact = post->xact;
+    }
+  l++;
+
+  xact = (*posts.begin())->xact;
+
+  int i = 0;
+  for (post_t* post : posts) {
+    if (xact != post->xact) {
+      xact = post->xact;
+      i++;
+    }
+
+    bool print = false;
+    if (head_count) {
+      if (head_count > 0 && i < head_count)
+        print = true; // NOLINT(bugprone-branch-clone)
+      else if (head_count < 0 && i >= -head_count)
+        print = true;
+    }
+
+    if (!print && tail_count) {
+      if (tail_count > 0 && l - i <= tail_count)
+        print = true; // NOLINT(bugprone-branch-clone)
+      else if (tail_count < 0 && l - i > -tail_count)
+        print = true;
+    }
+
+    if (print)
+      item_handler<post_t>::operator()(*post);
+  }
+  posts.clear();
+
+  item_handler<post_t>::flush();
+}
+
+/**
+ * Accumulate postings and track transaction boundaries.
+ *
+ * When only --head is active (no --tail), an early termination optimization
+ * triggers flush() as soon as head_count transactions have been seen,
+ * avoiding accumulation of the entire posting set.
+ */
+void truncate_xacts::operator()(post_t& post) {
+  if (completed)
+    return;
+
+  if (last_xact != post.xact) {
+    if (last_xact)
+      xacts_seen++;
+    last_xact = post.xact;
+  }
+
+  if (tail_count == 0 && head_count > 0 && xacts_seen >= static_cast<std::size_t>(head_count)) {
+    flush();
+    completed = true;
+    return;
+  }
+
+  posts.push_back(&post);
+}
+
+/*--- Sorting ---*/
+
+/**
+ * Sort accumulated postings by sort_order and forward them downstream.
+ *
+ * Uses std::stable_sort with compare_items to preserve the relative order
+ * of postings with equal sort keys.  After sorting, the POST_EXT_SORT_CALC
+ * flag is cleared from each posting's xdata to allow re-evaluation by
+ * downstream handlers.
+ */
+void sort_posts::post_accumulated_posts() {
+  std::stable_sort(posts.begin(), posts.end(), compare_items<post_t>(sort_order, report));
+
+  for (post_t* post : posts) {
+    post->xdata().drop_flags(POST_EXT_SORT_CALC);
+    item_handler<post_t>::operator()(*post);
+  }
+
+  posts.clear();
+}
+
+/*--- Helper utilities ---*/
+
+namespace {
+/// Split a string by a delimiter character into a list of substrings.
+void split_string(const string& str, const char ch, std::list<string>& strings) {
+  const char* b = str.c_str();
+  for (const char* p = b; *p; p++) {
+    if (*p == ch) {
+      strings.push_back(string(b, static_cast<std::string::size_type>(p - b)));
+      b = p + 1;
+    }
+  }
+  strings.push_back(string(b));
+}
+
+/// Create or find a temporary account from a list of path components.
+account_t* create_temp_account_from_path(std::list<string>& account_names, temporaries_t& temps,
+                                         account_t* master) {
+  account_t* new_account = nullptr;
+  for (const string& name : account_names) {
+    if (new_account) {
+      new_account = new_account->find_account(name);
+    } else {
+      new_account = master->find_account(name, false);
+      if (!new_account)
+        new_account = &temps.create_account(name, master);
+    }
+  }
+
+  assert(new_account != nullptr);
+  return new_account;
+}
+} // namespace
+
+/*--- Anonymization ---*/
+
+/**
+ * Replace a commodity symbol with a sequential letter label (A, B, C, ..., AA, AB, ...).
+ *
+ * The mapping is stable: the same original commodity always maps to the same
+ * label within a single anonymization pass.  Commodity flags and precision
+ * are preserved from the original.  Annotated commodities (e.g.
+ * AAA{1.00 EUR} and AAA{2.00 EUR}) share the same label as their base
+ * commodity (AAA), since the index key is the referent (base) rather than
+ * the per-annotation pointer.  (an earlier report)
+ */
+void anonymize_posts::render_commodity(amount_t& amt) {
+  commodity_t& comm(amt.commodity());
+  commodity_t* base = &comm.referent();
+
+  std::size_t id;
+  bool newly_added = false;
+
+  commodity_index_map::iterator i = comms.find(base);
+  if (i == comms.end()) {
+    id = next_comm_id++;
+    newly_added = true;
+    comms.insert(commodity_index_map::value_type(base, id));
+  } else {
+    id = (*i).second;
+  }
+
+  std::ostringstream buf;
+  do {
+    buf << static_cast<char>('A' + (id % 26));
+    id /= 26;
+  } while (id > 0);
+
+  if (amt.has_annotation())
+    amt.set_commodity(*commodity_pool_t::current_pool->find_or_create(buf.str(), amt.annotation()));
+  else
+    amt.set_commodity(*commodity_pool_t::current_pool->find_or_create(buf.str()));
+
+  if (newly_added) {
+    amt.commodity().set_flags(comm.flags());
+    amt.commodity().set_precision(comm.precision());
+  }
+}
+
+/**
+ * Anonymize a posting by replacing its payee, account names, and commodity
+ * symbols with hashed/sequential substitutes.
+ *
+ * A new temporary transaction is created for each distinct xact, with the
+ * payee replaced by a SHA1 hash.  Account names at each level are similarly
+ * hashed.  Amounts retain their numeric value but receive relabeled
+ * commodities.  Notes, codes, and tags are stripped entirely.
+ */
+void anonymize_posts::operator()(post_t& post) {
+  bool copy_xact_details = false;
+
+  if (last_xact != post.xact) {
+    temps.copy_xact(*post.xact);
+    last_xact = post.xact;
+    copy_xact_details = true;
+  }
+  xact_t& xact = temps.last_xact();
+  xact.code = std::nullopt;
+
+  if (copy_xact_details) {
+    xact.copy_details(*post.xact);
+
+    std::ostringstream buf;
+    buf << reinterpret_cast<boost::uintmax_t>(post.xact->payee.c_str()) << integer_gen()
+        << post.xact->payee.c_str();
+    xact.payee = sha1sum(buf.str(), 8);
+    xact.note = none;
+  } else {
+    xact.journal = post.xact->journal;
+  }
+
+  std::list<string> account_names;
+
+  for (account_t* acct = post.account; acct && acct->parent; acct = acct->parent) {
+    auto it = acct_hashes.find(acct);
+    if (it != acct_hashes.end()) {
+      account_names.push_front(it->second);
+    } else {
+      std::ostringstream buf;
+      buf << integer_gen() << acct << acct->fullname();
+      string hashed = sha1sum(buf.str(), 8);
+      acct_hashes[acct] = hashed;
+      account_names.push_front(hashed);
+    }
+  }
+
+  account_t* new_account =
+      create_temp_account_from_path(account_names, temps, xact.journal->master);
+  post_t& temp = temps.copy_post(post, xact, new_account);
+  temp.note = none;
+  temp.add_flags(POST_ANONYMIZED);
+
+  render_commodity(temp.amount);
+  if (temp.amount.has_annotation()) {
+    temp.amount.annotation().tag = std::nullopt;
+    if (temp.amount.annotation().price)
+      render_commodity(*temp.amount.annotation().price);
+  }
+
+  if (temp.cost)
+    render_commodity(*temp.cost);
+  if (temp.assigned_amount)
+    render_commodity(*temp.assigned_amount);
+
+  (*handler)(temp);
+}
+
+/*--- Calculation ---*/
+
+/**
+ * Evaluate the amount expression for this posting and update running totals.
+ *
+ * For each posting, this handler:
+ * 1. Propagates the running total and sequence count from the previous posting.
+ * 2. Evaluates amount_expr and stores the result in xdata.visited_value.
+ * 3. Marks the posting and its account as visited.
+ * 4. If calc_running_total is true, adds the visited_value to the running total.
+ * 5. If maintain_stripped_total is true, incrementally maintains a pre-stripped
+ *    display total (O(1) per posting) for downstream display_filter_posts.
+ */
+void calc_posts::operator()(post_t& post) {
+  post_t::xdata_t& xdata(post.xdata());
+
+  // When --average is active with an interval report (e.g. --monthly),
+  // interval_posts emits one ITEM_GENERATED posting per account per period,
+  // all sharing the same synthetic xact.  Two adjustments are needed:
+  //
+  // 1. Count stability: keep the period counter the same for all accounts
+  //    within the same period group, so --average divides by the number of
+  //    elapsed intervals rather than the number of account rows.
+  //
+  // 2. Per-account total (only when period_average_ is enabled): seed each
+  //    account's running total from its own accumulator rather than from the
+  //    global running total.  Without this, the second and later accounts in
+  //    a period inherit the blended total of all preceding accounts, making
+  //    each account's average wrong.
+  bool same_generated_group = false;
+  if (last_post) {
+    assert(last_post->has_xdata());
+    same_generated_group = (post.has_flags(ITEM_GENERATED) &&
+                            last_post->has_flags(ITEM_GENERATED) && post.xact == last_post->xact);
+    if (same_generated_group)
+      xdata.count = last_post->xdata().count;
+    else
+      xdata.count = last_post->xdata().count + 1;
+    if (calc_running_total) {
+      if (period_average_ && post.has_flags(ITEM_GENERATED)) {
+        // Seed each account's running total from its own per-account
+        // accumulator so that multi-account period groups (from
+        // interval_posts) each show their own independent average.
+        // When the account has no prior history (first appearance), leave
+        // xdata.total unset so add_or_set_value() below initialises it
+        // to just this post's value, giving the account a clean running
+        // total independent of other accounts in the same period.
+        auto it = account_period_totals_.find(post.account);
+        if (it != account_period_totals_.end())
+          xdata.total = it->second;
+      } else {
+        xdata.total = last_post->xdata().total;
+      }
+    }
+  } else {
+    xdata.count = 1;
+  }
+
+  post.add_to_value(xdata.visited_value, amount_expr);
+  xdata.add_flags(POST_EXT_VISITED);
+
+  account_t* acct = post.reported_account();
+  acct->xdata().add_flags(ACCOUNT_EXT_VISITED);
+
+  if (calc_running_total) {
+    add_or_set_value(xdata.total, xdata.visited_value);
+    // Update the per-account accumulator for ITEM_GENERATED postings so that
+    // subsequent periods for the same account carry the correct baseline.
+    if (period_average_ && post.has_flags(ITEM_GENERATED))
+      account_period_totals_[post.account] = xdata.total;
+
+    // Incrementally maintain a stripped display total alongside the
+    // regular total.  Instead of stripping the entire running total
+    // (O(K) per posting where K = annotated commodities), we strip
+    // only this posting's visited_value (O(1)) and add it to the
+    // previous stripped total.  This relies on strip_annotations
+    // being distributive over balance addition.
+    if (maintain_stripped_total) {
+      if (last_post && last_post->xdata().has_flags(POST_EXT_DISPLAY_TOTAL_CACHED))
+        xdata.display_total = last_post->xdata().display_total;
+
+      value_t stripped_value = xdata.visited_value.strip_annotations(what_to_keep);
+      add_or_set_value(xdata.display_total, stripped_value);
+      xdata.add_flags(POST_EXT_DISPLAY_TOTAL_CACHED);
+    }
+  }
+
+  item_handler<post_t>::operator()(post);
+
+  last_post = &post;
+}
+
+/*--- Synthetic posting generation helper ---*/
+
+namespace {
+/**
+ * Create a synthetic (generated) posting and forward it through the handler.
+ *
+ * This helper is used by multiple filters (collapse_posts, subtotal_posts,
+ * changed_value_posts, display_filter_posts, posts_as_equity) to create
+ * temporary postings that represent computed values rather than journal entries.
+ * The posting is attached to the given xact and account, with its amount set
+ * from the value parameter.  Balance and sequence values are stored as compound
+ * values in xdata.
+ *
+ * @param value            The amount/balance to assign to the posting.
+ * @param account          The account for the synthetic posting.
+ * @param xact             The transaction to attach the posting to.
+ * @param temps            Temporary storage owning the posting's lifetime.
+ * @param handler          The downstream handler to receive the posting.
+ * @param date             Optional date override for the posting.
+ * @param act_date_p       If true, date is an actual date; if false, a value date.
+ * @param total            Optional total to store in xdata.
+ * @param direct_amount    If true, mark as POST_EXT_DIRECT_AMT.
+ * @param mark_visited     If true, mark posting and account as visited.
+ * @param bidir_link       If true, create bidirectional xact/post links.
+ * @param source_post      Optional source posting to copy metadata from.
+ * @param force_virtual    If true, force the posting to be virtual.
+ * @param force_must_balance If true, force virtual posting to require balance.
+ */
+void handle_value(const value_t& value, account_t* account, xact_t* xact, temporaries_t& temps,
+                  const post_handler_ptr& handler, const date_t& date = date_t(),
+                  const bool act_date_p = true, const value_t& total = value_t(),
+                  const bool direct_amount = false, const bool mark_visited = false,
+                  const bool bidir_link = true, post_t* source_post = nullptr,
+                  const bool force_virtual = false, const bool force_must_balance = false) {
+  post_t& post = temps.create_post(*xact, account, bidir_link);
+  post.add_flags(ITEM_GENERATED);
+
+  // Copy tags/metadata from the source posting so that revaluation posts
+  // inherit tags and can be properly filtered by predicates like --limit
+  if (source_post && source_post->metadata)
+    post.metadata = source_post->metadata;
+
+  // If the caller explicitly specifies that this posting is virtual (e.g.,
+  // when subtotal_posts accumulates virtual and non-virtual postings for the
+  // same account as separate entries), use that flag directly.  Otherwise,
+  // infer virtual status from account xdata flags as before.
+  if (force_virtual) {
+    post.add_flags(POST_VIRTUAL);
+    if (force_must_balance)
+      post.add_flags(POST_MUST_BALANCE);
+  } else if (account && account->has_xdata() &&
+             account->xdata().has_flags(ACCOUNT_EXT_AUTO_VIRTUALIZE)) {
+    if (!account->xdata().has_flags(ACCOUNT_EXT_HAS_NON_VIRTUALS)) {
+      post.add_flags(POST_VIRTUAL);
+      if (!account->xdata().has_flags(ACCOUNT_EXT_HAS_UNB_VIRTUALS))
+        post.add_flags(POST_MUST_BALANCE);
+    }
+  }
+
+  post_t::xdata_t& xdata(post.xdata());
+
+  if (is_valid(date)) {
+    if (act_date_p)
+      xdata.date = date;
+    else
+      xdata.value_date = date;
+  }
+
+  value_t temp(value);
+
+  switch (value.type()) {
+  case value_t::BOOLEAN:
+  case value_t::INTEGER:
+    temp.in_place_cast(value_t::AMOUNT);
+    [[fallthrough]];
+
+  case value_t::AMOUNT:
+    post.amount = temp.as_amount();
+    break;
+
+  case value_t::BALANCE:
+  case value_t::SEQUENCE:
+    xdata.compound_value = temp;
+    xdata.add_flags(POST_EXT_COMPOUND);
+    break;
+
+  case value_t::DATETIME:
+  case value_t::DATE:
+  default:
+    assert(false);
+    break;
+  }
+
+  if (!total.is_null())
+    xdata.total = total;
+
+  if (direct_amount)
+    xdata.add_flags(POST_EXT_DIRECT_AMT);
+
+  DEBUG("filters.changed_value.rounding", "post.amount = " << post.amount);
+
+  (*handler)(post);
+
+  if (mark_visited) {
+    post.xdata().add_flags(POST_EXT_VISITED);
+    post.account->xdata().add_flags(ACCOUNT_EXT_VISITED);
+  }
+}
+} // namespace
+
+/*--- Collapsing ---*/
+
+void collapse_posts::create_accounts() {
+  global_totals_account = &temps.create_account(_("<Total>"), report.session.journal->master);
+  // <Total> is parented to the journal master so that get_account() can walk
+  // up to the real journal root for account() lookups (an earlier report).  But
+  // <Total> is a synthetic top-level summary account; like the other
+  // synthetics (<None>, <Adjustment>, <Revalued>) it must report depth 0 so
+  // that --depth 0 reports include it instead of filtering it out (an earlier report).
+  global_totals_account->depth = 0;
+}
+
+/**
+ * Emit the collapsed representation of the current transaction's postings.
+ *
+ * The behavior depends on flags and counts:
+ * - **--collapse-if-zero with non-zero subtotal**: pass all component postings
+ *   through uncollapsed.
+ * - **Regular collapse, single displayed post**: optimize by passing the
+ *   original posting through directly.
+ * - **Regular collapse, multiple posts**: create synthetic postings with
+ *   per-account totals (or grouped by date+account when --depth with --effective).
+ * - **--collapse-if-zero with zero subtotal**: suppress entirely.
+ */
+void collapse_posts::report_subtotal() {
+  if (!count)
+    return;
+
+  std::size_t displayed_count = 0;
+  for (post_t* post : component_posts) {
+    bind_scope_t bound_scope(report, *post);
+    if (only_predicate(bound_scope) && display_predicate(bound_scope))
+      displayed_count++;
+  }
+
+  // NOLINTBEGIN(bugprone-branch-clone)
+  if (only_collapse_if_zero && !subtotal.is_zero()) {
+    // --collapse-if-zero with non-zero subtotal: pass all component posts
+    // through uncollapsed.  Must be checked before the displayed_count == 1
+    // optimisation because display_predicate evaluates on posts that have not
+    // yet had their running totals computed by calc_posts, so the predicate
+    // result is unreliable at this point.
+    for (post_t* post : component_posts)
+      item_handler<post_t>::operator()(*post);
+  } else if (!only_collapse_if_zero && collapse_depth == 0 && displayed_count == 1) {
+    // Regular --collapse optimisation: only one post matched the display
+    // predicate, so pass it through directly rather than building a synthetic
+    // posting.
+    item_handler<post_t>::operator()(*last_post);
+  } else if (!only_collapse_if_zero) {
+    // Regular --collapse: collapse all component posts into synthetic
+    // posting(s).
+    if (collapse_depth > 0 && item_t::use_aux_date) {
+      // When using --depth with --effective, group posts by both the
+      // depth-truncated account and effective date, so that postings with
+      // different effective dates are not incorrectly collapsed together.
+      typedef std::pair<date_t, account_t*> date_acct_key;
+      typedef std::map<date_acct_key, value_t> grouped_totals_map;
+      grouped_totals_map grouped;
+
+      for (post_t* post : component_posts) {
+        account_t* acct = post->account;
+        while (acct->depth > collapse_depth && acct->parent)
+          acct = acct->parent;
+
+        date_t d = post->date();
+        date_acct_key key(d, acct);
+        post->add_to_value(grouped[key], amount_expr);
+      }
+
+      for (const grouped_totals_map::value_type& entry : grouped) {
+        date_t d = entry.first.first;
+        account_t* acct = entry.first.second;
+
+        xact_t& xact = temps.create_xact();
+        xact.payee = last_xact->payee;
+        xact._date = d;
+
+        handle_value(/* value=      */ entry.second,
+                     /* account=    */ acct,
+                     /* xact=       */ &xact,
+                     /* temps=      */ temps,
+                     /* handler=    */ handler,
+                     /* date=       */ d,
+                     /* act_date_p= */ true);
+      }
+    } else {
+      date_t earliest_date;
+      date_t latest_date;
+
+      for (post_t* post : component_posts) {
+        date_t date = post->date();
+        date_t value_date = post->value_date();
+        if (!is_valid(earliest_date) || date < earliest_date)
+          earliest_date = date;
+        if (!is_valid(latest_date) || value_date > latest_date)
+          latest_date = value_date;
+      }
+
+      xact_t& xact = temps.create_xact();
+      xact.payee = last_xact->payee;
+      xact._date = (is_valid(earliest_date) ? earliest_date : last_xact->_date);
+
+      DEBUG("filters.collapse", "Pseudo-xact date = " << *xact._date);
+      DEBUG("filters.collapse", "earliest date    = " << earliest_date);
+      DEBUG("filters.collapse", "latest date      = " << latest_date);
+
+      for (totals_map::value_type& pat : totals) {
+        handle_value(/* value=      */ pat.second,
+                     /* account=    */ pat.first,
+                     /* xact=       */ &xact,
+                     /* temps=      */ temps,
+                     /* handler=    */ handler,
+                     /* date=       */ latest_date,
+                     /* act_date_p= */ false);
+      }
+    }
+  }
+  // NOLINTEND(bugprone-branch-clone)
+  // When only_collapse_if_zero && subtotal.is_zero(): suppress entirely
+  // (fall through to cleanup below).
+
+  totals.clear();
+  component_posts.clear();
+
+  last_xact = nullptr;
+  last_post = nullptr;
+  subtotal = value_t();
+  count = 0;
+}
+
+/// Find the totals bucket for an account, walking up to collapse_depth.
+value_t& collapse_posts::find_totals(account_t* account) {
+  if (collapse_depth == 0)
+    return totals[global_totals_account];
+
+  if (account->depth <= collapse_depth)
+    return totals[account];
+
+  // else recurse
+  return find_totals(account->parent);
+}
+
+/**
+ * Accumulate a posting into the current transaction's collapse group.
+ *
+ * When a new transaction boundary is detected, the previous transaction's
+ * accumulated postings are flushed via report_subtotal().
+ */
+void collapse_posts::operator()(post_t& post) {
+  // If we've reached a new xact, report on the subtotal
+  // accumulated thus far.
+
+  if (last_xact != post.xact && count > 0)
+    report_subtotal();
+
+  post.add_to_value(subtotal, amount_expr);
+  post.add_to_value(find_totals(post.account), amount_expr);
+
+  component_posts.push_back(&post);
+
+  last_xact = post.xact;
+  last_post = &post;
+  count++;
+}
+
+/*--- Related posts ---*/
+
+/**
+ * For each collected posting, forward the sibling postings from its transaction.
+ *
+ * A posting is forwarded if it has not been handled yet and either:
+ * - It was not originally received (it is a "related" sibling), or
+ * - also_matching is true (include the originally matched postings too).
+ * All sibling postings are forwarded, including those generated by automated
+ * transactions (ITEM_GENERATED), so that --related shows the complete picture
+ * of what a matched transaction touches.
+ */
+void related_posts::flush() {
+  if (posts.size() > 0) {
+    for (post_t* post : posts) {
+      assert(post->xact);
+      for (post_t* r_post : post->xact->posts) {
+        post_t::xdata_t& xdata(r_post->xdata());
+        if (!xdata.has_flags(POST_EXT_HANDLED) &&
+            (!xdata.has_flags(POST_EXT_RECEIVED) || also_matching)) {
+          xdata.add_flags(POST_EXT_HANDLED);
+          item_handler<post_t>::operator()(*r_post);
+        }
+      }
+    }
+  }
+
+  item_handler<post_t>::flush();
+}
+
+/*--- Display filtering and rounding ---*/
+
+display_filter_posts::display_filter_posts(post_handler_ptr handler, report_t& _report,
+                                           bool _show_rounding)
+    : item_handler<post_t>(std::move(handler)), report(_report),
+      display_amount_expr(report.HANDLER(display_amount_).expr),
+      display_total_expr(report.HANDLER(display_total_).expr), show_rounding(_show_rounding),
+      has_stripped_cache(false), what_to_keep(report.what_to_keep()) {
+  // The incremental stripped total optimization is only safe when the
+  // display_total expression is the simple running total accumulation
+  // (i.e., display_total_ = total_expr, and total_ = total, alone or with
+  // only --flat's addition; see report_t::total_is_running_total).
+  // Options like --market, --exchange, --average, etc. modify these
+  // expressions, breaking the distributive property:
+  // strip(f(total)) != f(strip(total)).
+  incremental_strip_eligible = report.HANDLER(display_total_).expr.exprs.empty() &&
+                               report.HANDLER(display_total_).expr.base_expr == "total_expr" &&
+                               report.total_is_running_total() && !what_to_keep.keep_all();
+  create_accounts();
+  TRACE_CTOR(display_filter_posts, "post_handler_ptr, report_t&, bool");
+}
+
+/**
+ * Compute the rounding adjustment and decide whether to display the posting.
+ *
+ * Compares the new display total (after this posting) with the previous one.
+ * If they differ due to display rounding, emits a synthetic <Adjustment>
+ * posting to compensate.  Returns true if the posting should be displayed
+ * (non-zero display amount or --empty), false otherwise.
+ *
+ * Uses an incremental optimization when possible: instead of stripping the
+ * full running total (O(K) GMP ops), strips only this posting's contribution
+ * and adds it to the cached stripped total from the previous posting.
+ */
+bool display_filter_posts::output_rounding(post_t& post) {
+  bind_scope_t bound_scope(report, post);
+  value_t new_display_total;
+
+  if (show_rounding) {
+    // Optimization: use incremental stripped total computation when
+    // possible.  Instead of stripping the full running total (O(K) GMP
+    // operations where K = number of annotated commodities), we strip
+    // only the posting's contribution and add it to the cached stripped
+    // total from the previous posting (O(1) GMP operations).
+    //
+    // strip_annotations is distributive over balance addition:
+    //   strip(total[n]) = strip(total[n-1]) + strip(visited_value[n])
+    //
+    // We fall back to full stripping when:
+    //   - This is the first posting (no cache yet)
+    //   - The display_total_expr is non-default (--market, --exchange, etc.)
+    //   - The posting is a revalued/generated posting
+    //   - The posting doesn't have visited_value set by calc_posts
+    if (has_stripped_cache && incremental_strip_eligible && post.account != revalued_account &&
+        post.has_xdata() && post.xdata().has_flags(POST_EXT_VISITED) &&
+        !post.xdata().visited_value.is_null()) {
+      // Incremental path: strip just the posting's contribution
+      value_t stripped_delta = post.xdata().visited_value.strip_annotations(what_to_keep);
+      new_display_total = last_stripped_display_total;
+      add_or_set_value(new_display_total, stripped_delta);
+    } else {
+      // Full path: strip the entire display total from scratch
+      new_display_total = (display_total_expr.calc(bound_scope).strip_annotations(what_to_keep));
+    }
+
+    DEBUG("filters.changed_value.rounding",
+          "rounding.new_display_total     = " << new_display_total);
+  }
+
+  // Allow the posting to be displayed if:
+  //  1. Its display_amount would display as non-zero, or
+  //  2. The --empty option was specified, or
+  //  3. a) The account of the posting is <Revalued>, and
+  //     b) the revalued option is specified, and
+  //     c) the --no-rounding option is not specified.
+
+  if (post.account == revalued_account) {
+    if (show_rounding)
+      last_display_total = new_display_total;
+    // Revalued postings break the incremental chain since they
+    // modify the total in non-standard ways.
+    has_stripped_cache = false;
+    return true;
+  }
+
+  if (value_t repriced_amount =
+          (display_amount_expr.calc(bound_scope).strip_annotations(what_to_keep))) {
+    if (!last_display_total.is_null()) {
+      DEBUG("filters.changed_value.rounding",
+            "rounding.repriced_amount       = " << repriced_amount);
+
+      value_t precise_display_total(new_display_total.display_rounded() -
+                                    repriced_amount.display_rounded());
+
+      DEBUG("filters.changed_value.rounding",
+            "rounding.precise_display_total = " << precise_display_total);
+      DEBUG("filters.changed_value.rounding",
+            "rounding.last_display_total    = " << last_display_total);
+
+      if (value_t diff = precise_display_total - last_display_total) {
+        DEBUG("filters.changed_value.rounding", "rounding.diff                  = " << diff);
+
+        handle_value(/* value=         */ diff,
+                     /* account=       */ rounding_account,
+                     /* xact=          */ post.xact,
+                     /* temps=         */ temps,
+                     /* handler=       */ handler,
+                     /* date=          */ date_t(),
+                     /* act_date_p=    */ true,
+                     /* total=         */ precise_display_total,
+                     /* direct_amount= */ true,
+                     /* mark_visited=  */ false,
+                     /* bidir_link=    */ false);
+      }
+    }
+    if (show_rounding) {
+      last_display_total = new_display_total;
+      // Update the incremental cache and store in xdata for the
+      // format's scrub(display_total) to reuse.
+      last_stripped_display_total = new_display_total;
+      has_stripped_cache = true;
+      if (post.has_xdata()) {
+        post.xdata().display_total = new_display_total;
+        post.xdata().add_flags(POST_EXT_DISPLAY_TOTAL_CACHED);
+      }
+    }
+    return true;
+  } else {
+    return report.HANDLED(empty);
+  }
+}
+
+/// Forward the posting downstream only if output_rounding() approves it.
+void display_filter_posts::operator()(post_t& post) {
+  if (output_rounding(post))
+    item_handler<post_t>::operator()(post);
+}
+
+/*--- Revaluation (changed value) ---*/
+
+namespace {
+/**
+ * Whether the report's amount expression is one that the report builds from
+ * its own options and that passes a posting's amount on as it is, so that
+ * with the posting's cost read in place of the amount it yields the cost of
+ * the posting's contribution to the running total (see cost_baseline()).
+ *
+ * The base expression is that of the default report, of --basis, of --price
+ * or of --dc, and each piece appended to it is one that --round or --unround
+ * appends, the valuation at today that --round appends under -V, or the pair
+ * of an amount and its cleared part that the cleared command appends.  The
+ * test compares the expressions as strings, as chain_post_handlers does to
+ * decide whether display_filter_posts may add rounding postings.
+ */
+bool amount_expr_reads_cost(const report_t& report) {
+  // The base expression that the --dc handler in report.h installs.
+  static const char* const dc_expr =
+      "is_seq(amount) ? amount : (amount > 0 ? amount : 0, amount < 0 ? amount : 0)";
+  static const char* const bases[] = {"amount", "rounded(cost)", "price", dc_expr};
+  static const char* const pieces[] = {"roundto_commodity(amount_expr)", "unrounded(amount_expr)",
+                                       "market(amount_expr, today, exchange)",
+                                       "(amount, cleared ? amount : 0)"};
+  auto listed = [](const string& expr, const auto& list) {
+    return std::any_of(std::begin(list), std::end(list),
+                       [&expr](const char* entry) { return expr == entry; });
+  };
+  const merged_expr_t& expr(report.HANDLER(amount_).expr);
+  return listed(expr.base_expr, bases) &&
+         std::all_of(expr.exprs.begin(), expr.exprs.end(),
+                     [&listed](const string& piece) { return listed(piece, pieces); });
+}
+
+/**
+ * Whether -X, when given, names a single commodity: the form that
+ * value_t::exchange_commodities() values directly, with no list of
+ * commodities, price expression or selective conversion.
+ */
+bool exchange_names_one_commodity(const report_t& report) {
+  return !report.HANDLED(exchange_) ||
+         report.HANDLER(exchange_).str().find_first_of(",=:") == string::npos;
+}
+
+/**
+ * Whether changed_value_posts builds its report on a cost baseline (see the
+ * class note): an accounts report (balance or cleared) under -V or -X with
+ * --unrealized whose running total is the sum of the report's amount
+ * expression over the journal's postings, and whose display shows that
+ * total.
+ *
+ * Every other report keeps the between-posting revaluation:
+ *
+ * - Under -V or -X, --immediate values each posting on its own date
+ *   already, so a cost baseline would book the difference between that value
+ *   and the cost as an unrealized gain; for a lot sale that difference is the
+ *   gain already realized, booked again as an unrealized loss
+ *   (regress/unrealized-excluded-reports; regress/1821_2 guards against the
+ *   same symptom).
+ * - -H nails each posting at its value on its own date, and flush() books no
+ *   revaluation under it, so a cost baseline would be compared with nothing;
+ *   valuing from cost there omitted a balancing amount below the display
+ *   precision under -X (regress/1692).
+ * - -G (which sets --revalued-total) reports the gain itself, market value
+ *   less cost; a cost baseline booked its unrealized row as the whole change
+ *   in value since the purchase (regress/unrealized-excluded-reports).
+ * - --plopen makes the amount a pair of amount and cost and values it at
+ *   today, so no revaluation is booked; a cost baseline of plain amounts
+ *   cannot be added to that pair.
+ * - --percent shows each account's share of its parent, not a running total,
+ *   and never values a holding; valuing one here could evaluate a lot's value
+ *   expression that fails (regress/cov9-annotate-value-expr).
+ * - --average shows a running average, and calc_posts seeds the total of a
+ *   generated posting (an automated transaction's, for instance) from a
+ *   per-account accumulator, so the running total is not the sum over the
+ *   postings seen here.  --deviation shows each amount less the total.
+ * - --period (and -M and the rest), --dow and --by-payee pass on subtotals
+ *   that carry no cost; valuing them books the gain that regress/1821_2
+ *   realizes a second time under -M.
+ * - Budget reports receive generated budget postings whose amount
+ *   budget_posts negates while their cost keeps its sign, and the budget
+ *   command pairs each amount with its budget.
+ * - Under --forecast the forecast-while filter sits downstream of this
+ *   handler (chain_post_handlers), so the forecast posting that ends the
+ *   forecast enters the running total but is never displayed.
+ * - Under --anon, anonymize_posts relabels a posting's cost and the price in
+ *   its lot annotation separately and can give one commodity two labels (in
+ *   regress/1190 the cost is in B and the fixated price in C), so the cost is
+ *   not in the terms in which the lot is valued.
+ * - --pivot, --pivot-only, --account, --payee and --date (transfer_details),
+ *   the account-rewrite and payee-rewrite directives (rewrite_posts, which
+ *   chain_post_handlers adds under the same condition) and --inject
+ *   (inject_posts) copy a posting into a transaction of its own, dated by
+ *   the posting.  A posting that carries its own date then no longer shares
+ *   the date on which cost_baseline values the costs of the rest of its
+ *   transaction, so under -X the two sides of a balanced transaction are
+ *   converted at different rates (regress/unrealized-footing-posting-date,
+ *   regress/unrealized-account-rewrite and regress/unrealized-payee-rewrite).
+ *   --inject also leaves on the posting it generates the cost of the posting
+ *   it copies (regress/unrealized-excluded-reports).
+ * - An amount expression of the user's own (--amount or -t, or the collect
+ *   clause of select), and any other than those that amount_expr_reads_cost
+ *   accepts: cost_baseline reads the cost in place of the amount, which gives
+ *   the cost of the posting's contribution only for an expression that
+ *   passes the amount on as it is, as the report's own expressions do.  An
+ *   expression that values the amount, tests its commodity or drops the
+ *   commodity does not.  market(amount, value_date, exchange), given by hand,
+ *   is the expression that --immediate installs, and a baseline at cost
+ *   booked the gain realized by a sale a second time
+ *   (regress/unrealized-excluded-reports).
+ * - -X naming more than one commodity (a list, a price expression or a
+ *   selective conversion): such a report can value a holding into one of
+ *   its commodities and leave the cost of the holding in another, which it
+ *   does not convert, so the holding would book no gain where the
+ *   revaluation between postings books one (under -X 'EUR,$' in
+ *   regress/unrealized-unconvertible-cost).
+ */
+bool uses_cost_baseline(const report_t& report, bool for_accounts_report, bool show_unrealized) {
+  const journal_t& journal(*report.session.journal);
+  return for_accounts_report && show_unrealized && report.HANDLED(market) &&
+         amount_expr_reads_cost(report) && exchange_names_one_commodity(report) &&
+         !report.HANDLED(historical) && !report.HANDLED(immediate) &&
+         !report.HANDLED(revalued_total_) && !report.HANDLED(plopen) && !report.HANDLED(percent) &&
+         !report.HANDLED(average) && !report.HANDLED(deviation) && !report.HANDLED(period_) &&
+         !report.HANDLED(dow) && !report.HANDLED(by_payee) &&
+         report.budget_flags == BUDGET_NO_BUDGET && !report.HANDLED(forecast_while_) &&
+         !report.HANDLED(anon) && !report.HANDLED(pivot_) && !report.HANDLED(pivot_only_) &&
+         !report.HANDLED(account_) && !report.HANDLED(payee_) && !report.HANDLED(date_) &&
+         !report.HANDLED(inject_) && journal.payee_rewrite_mappings.empty() &&
+         journal.account_rewrite_mappings.empty();
+}
+} // namespace
+
+changed_value_posts::changed_value_posts(post_handler_ptr handler, report_t& _report,
+                                         bool _for_accounts_report, bool _show_unrealized,
+                                         display_filter_posts* _display_filter)
+    : item_handler<post_t>(std::move(handler)), report(_report),
+      total_expr(report.HANDLED(revalued_total_) ? report.HANDLER(revalued_total_).expr
+                                                 : report.HANDLER(display_total_).expr),
+      display_total_expr(report.HANDLER(display_total_).expr),
+      changed_values_only(report.HANDLED(revalued_only)),
+      historical_prices_only(report.HANDLED(historical)), for_accounts_report(_for_accounts_report),
+      show_unrealized(_show_unrealized),
+      value_from_cost(uses_cost_baseline(_report, _for_accounts_report, _show_unrealized)),
+      amount_expr(report.HANDLER(amount_).expr), cost_expr("cost"),
+      held_value_expr("market(amount, value_date, exchange)"),
+      baseline_expr("market(amount_expr, value_date, exchange)"), last_post(nullptr),
+      display_filter(_display_filter) {
+  string gains_equity_account_name;
+  if (report.HANDLED(unrealized_gains_))
+    gains_equity_account_name = report.HANDLER(unrealized_gains_).str();
+  else
+    gains_equity_account_name = _("Equity:Unrealized Gains");
+  gains_equity_account = report.session.journal->master->find_account(gains_equity_account_name);
+  gains_equity_account->add_flags(ACCOUNT_GENERATED);
+
+  string losses_equity_account_name;
+  if (report.HANDLED(unrealized_losses_))
+    losses_equity_account_name = report.HANDLER(unrealized_losses_).str();
+  else
+    losses_equity_account_name = _("Equity:Unrealized Losses");
+  losses_equity_account = report.session.journal->master->find_account(losses_equity_account_name);
+  losses_equity_account->add_flags(ACCOUNT_GENERATED);
+
+  create_accounts();
+
+  TRACE_CTOR(changed_value_posts,
+             "post_handler_ptr, report_t&, bool, bool, display_filter_posts *");
+}
+
+namespace {
+/**
+ * Evaluate @p expr for @p post as though the posting were dated @p date and,
+ * when given, as though @p amount were its amount and @p total its running
+ * total.
+ *
+ * market(..., value_date, exchange) reads the posting's value date, which
+ * get_value_date() takes from xdata.value_date before xdata.date and date(),
+ * so both fields are overridden.  An amount is substituted the way filters
+ * substitute one, as the compound value that get_amount() returns in place
+ * of post.amount; a total replaces xdata.total, which get_total() returns.
+ * Every field is restored afterwards, also when the evaluation throws, so
+ * the posting is left as it was.
+ */
+value_t calc_as_of(report_t& report, post_t& post, const date_t& date, expr_t& expr,
+                   const value_t* amount = nullptr, const value_t* total = nullptr) {
+  post_t::xdata_t& xdata(post.xdata());
+  const date_t saved_date = xdata.date;
+  const date_t saved_value_date = xdata.value_date;
+  const bool saved_compound_flag = xdata.has_flags(POST_EXT_COMPOUND);
+  const value_t saved_compound_value = xdata.compound_value;
+  const value_t saved_total = xdata.total;
+  auto restore = [&]() {
+    xdata.date = saved_date;
+    xdata.value_date = saved_value_date;
+    xdata.compound_value = saved_compound_value;
+    if (!saved_compound_flag)
+      xdata.drop_flags(POST_EXT_COMPOUND);
+    xdata.total = saved_total;
+  };
+  xdata.date = date;
+  xdata.value_date = date;
+  if (amount) {
+    xdata.compound_value = *amount;
+    xdata.add_flags(POST_EXT_COMPOUND);
+  }
+  if (total)
+    xdata.total = *total;
+  try {
+    bind_scope_t bound_scope(report, post);
+    value_t result = expr.calc(bound_scope);
+    restore();
+    return result;
+  } catch (...) {
+    restore();
+    throw;
+  }
+}
+} // namespace
+
+/**
+ * Emit final revaluation up to the report terminus date.
+ *
+ * After all real postings have been processed, this generates one last
+ * revaluation for any price changes between the last posting and the
+ * report's terminus date.  Under value_from_cost that revaluation is the
+ * only one, so it is booked even when the last posting is dated after the
+ * terminus: the report values every holding at the terminus regardless of
+ * when it was acquired, and the equity rows must cover that whole change.
+ * Its baseline is cost_total put through the report's total expression at
+ * the terminus, so that it is compared in the same terms as repriced_total.
+ */
+void changed_value_posts::flush() {
+  if (last_post && (value_from_cost || last_post->date() <= report.terminus.date())) {
+    if (!historical_prices_only) {
+      // In plot mode (-j/-J) combined with period mode (-M/--period),
+      // suppress intermediate price entries: each period already reflects
+      // the correct market value at its end date, and extra intra-period
+      // revaluations would create unwanted extra data points for gnuplot
+      // (an earlier report).
+      bool suppress_for_plot =
+          report.HANDLED(period_) && (report.HANDLED(amount_data) || report.HANDLED(total_data));
+      if (!for_accounts_report && !suppress_for_plot)
+        output_intermediate_prices(*last_post, report.terminus.date());
+      if (value_from_cost)
+        last_total = calc_as_of(report, *last_post, report.terminus.date(), total_expr, nullptr,
+                                &cost_total);
+      output_revaluation(*last_post, report.terminus.date());
+    }
+    last_post = nullptr;
+  }
+  item_handler<post_t>::flush();
+}
+
+/**
+ * Generate a revaluation posting if the repriced total differs from last_total.
+ *
+ * Temporarily overrides the posting's xdata date to @p date, evaluates the
+ * total expression, and compares with last_total.  If they differ, a
+ * synthetic posting is emitted to either the <Revalued> account (register
+ * reports) or the equity gain/loss accounts (balance reports with --unrealized).
+ */
+void changed_value_posts::output_revaluation(post_t& post, const date_t& date) {
+  // When interval_posts creates period-end synthetic postings, it sets
+  // xdata.value_date = range_finish (the period-end date).  Because
+  // get_value_date() checks xdata.value_date before falling back to date(),
+  // simply setting xdata.date (as done below) is insufficient: the
+  // market(display_total, value_date, exchange) expression would still use
+  // the period-end date rather than the requested revaluation date.
+  // Save and restore xdata.value_date so that intermediate price dates are
+  // correctly used when called from output_intermediate_prices.
+  date_t saved_value_date;
+  const bool date_overridden = is_valid(date);
+  if (date_overridden) {
+    post_t::xdata_t& xdata(post.xdata());
+    saved_value_date = xdata.value_date;
+    xdata.date = date;
+    xdata.value_date = date;
+  }
+
+  try {
+    bind_scope_t bound_scope(report, post);
+    repriced_total = total_expr.calc(bound_scope);
+  } catch (...) {
+    if (date_overridden) {
+      post.xdata().date = date_t();
+      post.xdata().value_date = saved_value_date;
+    }
+    throw;
+  }
+  if (date_overridden) {
+    post.xdata().date = date_t();
+    post.xdata().value_date = saved_value_date;
+  }
+
+  DEBUG("filters.changed_value", "output_revaluation(last_total)     = " << last_total);
+  DEBUG("filters.changed_value", "output_revaluation(repriced_total) = " << repriced_total);
+
+  if (!last_total.is_null()) {
+    if (value_t diff = repriced_total - last_total) {
+      DEBUG("filters.changed_value",
+            "output_revaluation(strip(diff)) = " << diff.strip_annotations(report.what_to_keep()));
+
+      xact_t& xact = temps.create_xact();
+      xact.payee = _("Commodities revalued");
+      xact._date = is_valid(date) ? date : post.value_date();
+
+      // NOLINTBEGIN(bugprone-branch-clone)
+      if (!for_accounts_report) {
+        handle_value(/* value=         */ diff,
+                     /* account=       */ revalued_account,
+                     /* xact=          */ &xact,
+                     /* temps=         */ temps,
+                     /* handler=       */ handler,
+                     /* date=          */ *xact._date,
+                     /* act_date_p=    */ true,
+                     /* total=         */ repriced_total,
+                     /* direct_amount= */ false,
+                     /* mark_visited=  */ false,
+                     /* bidir_link=    */ true,
+                     /* source_post=   */ &post);
+      } else if (show_unrealized) {
+        handle_value(
+            /* value=         */ -diff,
+            /* account=       */ (diff < 0L ? losses_equity_account : gains_equity_account),
+            /* xact=          */ &xact,
+            /* temps=         */ temps,
+            /* handler=       */ handler,
+            /* date=          */ *xact._date,
+            /* act_date_p=    */ true,
+            /* total=         */ value_t(),
+            /* direct_amount= */ false,
+            /* mark_visited=  */ true,
+            /* bidir_link=    */ true,
+            /* source_post=   */ &post);
+      }
+      // NOLINTEND(bugprone-branch-clone)
+    }
+  }
+}
+
+namespace {
+struct insert_prices_in_map {
+  price_map_t& all_prices;
+
+  insert_prices_in_map(price_map_t& _all_prices) : all_prices(_all_prices) {}
+
+  void operator()(const datetime_t& date, const amount_t& price) {
+    all_prices.insert(price_map_t::value_type(date, price));
+  }
+};
+} // namespace
+
+/**
+ * Scan for commodity price changes between the last posting and the current one,
+ * generating a revaluation for each distinct pricing date.
+ *
+ * This handles the case where the commodity price database contains price
+ * entries between two postings.  The running total's balance is examined to
+ * find all commodities present, then each commodity's price history is
+ * queried for changes in the relevant date range.  A revaluation posting is
+ * emitted for each date where a price changed.
+ */
+void changed_value_posts::output_intermediate_prices(post_t& post, const date_t& current) {
+  // To fix BZan earlier report, examine the balance of last_post and determine whether the
+  // price of that amount changed after its date and before the new post's
+  // date.  If so, generate an output_revaluation for that price change.
+  // Mostly this is only going to occur if the user has a series of pricing
+  // entries, since a posting-based revaluation would be seen here as a post.
+
+  value_t display_total(last_total);
+
+  if (display_total.type() == value_t::SEQUENCE) {
+    xact_t& xact(temps.create_xact());
+
+    xact.payee = _("Commodities revalued");
+    xact._date = is_valid(current) ? current : post.value_date();
+
+    post_t& temp(temps.copy_post(post, xact));
+    temp.add_flags(ITEM_GENERATED);
+
+    post_t::xdata_t& xdata(temp.xdata());
+    if (is_valid(current))
+      xdata.date = current;
+
+    DEBUG("filters.revalued", "intermediate last_total = " << last_total);
+
+    switch (last_total.type()) {
+    case value_t::BOOLEAN:
+    case value_t::INTEGER:
+      last_total.in_place_cast(value_t::AMOUNT);
+      [[fallthrough]];
+
+    case value_t::AMOUNT:
+      temp.amount = last_total.as_amount();
+      break;
+
+    case value_t::BALANCE:
+    case value_t::SEQUENCE:
+      xdata.compound_value = last_total;
+      xdata.add_flags(POST_EXT_COMPOUND);
+      break;
+
+    case value_t::DATETIME:
+    case value_t::DATE:
+    default:
+      assert(false);
+      break;
+    }
+
+    bind_scope_t inner_scope(report, temp);
+    display_total = display_total_expr.calc(inner_scope);
+
+    DEBUG("filters.revalued", "intermediate display_total = " << display_total);
+  }
+
+  switch (display_total.type()) {
+  case value_t::VOID:
+  case value_t::INTEGER:
+  case value_t::SEQUENCE:
+    break;
+
+  case value_t::AMOUNT:
+    display_total.in_place_cast(value_t::BALANCE);
+    [[fallthrough]];
+
+  case value_t::BALANCE: {
+    price_map_t all_prices;
+
+    for (const balance_t::amounts_map::value_type& amt_comm : display_total.as_balance().amounts)
+      amt_comm.first->map_prices(insert_prices_in_map(all_prices), datetime_t(current),
+                                 datetime_t(post.value_date()), true);
+
+    // Choose the last price from each day as the price to use
+    typedef std::map<const date_t, bool> date_map;
+    date_map pricing_dates;
+
+    for (auto it = all_prices.rbegin(); it != all_prices.rend(); ++it) {
+      const auto& price = *it;
+      // This insert will fail if a later price has already been inserted
+      // for that date.
+      DEBUG("filters.revalued", "re-inserting " << price.second << " at " << price.first.date());
+      pricing_dates.insert(date_map::value_type(price.first.date(), true));
+    }
+
+    // Go through the time-sorted prices list, outputting a revaluation for
+    // each price difference.
+    for (const date_map::value_type& price : pricing_dates) {
+      output_revaluation(post, price.first);
+      last_total = repriced_total;
+    }
+    break;
+  }
+  default:
+    assert(false);
+    break;
+  }
+}
+
+/**
+ * The contribution of @p post to cost_total under value_from_cost.
+ *
+ * It is the report's amount expression with the posting's cost read in place
+ * of its amount, valued on the transaction's date, or on the terminus for a
+ * transaction dated after it, so that no price later than the report's
+ * valuation date enters the baseline.  Valuing every posting of a
+ * transaction on one date converts them all at the same rates, so a
+ * transaction that balances at cost contributes zero even when a posting
+ * carries its own date.  That holds because every posting seen here still
+ * belongs to its journal transaction: uses_cost_baseline excludes the reports
+ * whose handlers copy a posting into a transaction of its own, dated by the
+ * posting.  Evaluating the amount expression gives the
+ * contribution the shape of the posting's own contribution to the running
+ * total: a debit and credit pair under --dc, a plain amount otherwise.
+ *
+ * Where the report cannot compare the posting's own contribution with its
+ * cost at the terminus (incomparable_at_terminus), because it leaves the
+ * holding unvalued or cannot bring the cost to the commodity in which it
+ * values the holding, the posting contributes that instead, so that it adds
+ * nothing to the unrealized rows.  The test is needed only when the two
+ * contributions differ.  It is made one posting at a time, so a sale whose
+ * cost, the proceeds, the report cannot bring to the commodity in which it
+ * values the lot contributes the units sold at their value at the terminus,
+ * while their purchase contributed its cost; the change in the price of those
+ * units since their purchase then joins the unrealized rows
+ * (regress/unrealized-unconvertible-proceeds).
+ */
+value_t changed_value_posts::cost_baseline(post_t& post) {
+  value_t contribution;
+  value_t cost;
+  {
+    bind_scope_t bound_scope(report, post);
+    contribution = amount_expr.calc(bound_scope);
+    cost = cost_expr.calc(bound_scope);
+  }
+  const date_t terminus = report.terminus.date();
+  date_t date = post.xact ? post.xact->date() : post.date();
+  if (terminus < date)
+    date = terminus;
+  value_t at_cost = calc_as_of(report, post, date, baseline_expr, &cost);
+  if (at_cost.is_sequence() == contribution.is_sequence() && at_cost == contribution)
+    return at_cost;
+  return incomparable_at_terminus(post, contribution, at_cost) ? contribution : at_cost;
+}
+
+namespace {
+/// @p value as a balance, or a null value when it holds no amount.
+value_t as_balance(const value_t& value) {
+  if (value.is_amount() && !value.as_amount().is_null())
+    return balance_t(value.as_amount());
+  if (value.is_balance())
+    return value;
+  return value_t();
+}
+
+/// The commodities of the amounts in @p value.
+std::set<const commodity_t*> commodities_of(const value_t& value) {
+  std::set<const commodity_t*> commodities;
+  if (value.is_amount())
+    commodities.insert(&value.as_amount().commodity());
+  else if (value.is_balance())
+    for (const auto& pair : value.as_balance().amounts)
+      commodities.insert(pair.first);
+  return commodities;
+}
+} // namespace
+
+/**
+ * Whether the report cannot compare @p contribution, a posting's contribution
+ * to the running total, with @p at_cost, the posting's cost baseline, because
+ * valuing each of them at the terminus leaves them in different commodities.
+ *
+ * That is so for a holding the report leaves as it is, one in a commodity
+ * with no price (under -V also one declared with N) or an amount with no
+ * commodity, when its cost is valued into another commodity.  It is so also
+ * for a holding that the report values into a commodity to which it cannot
+ * bring the cost: under -X, a holding in the exchange commodity bought with
+ * a currency that has no price in it (regress/unrealized-unconvertible-cost),
+ * and under -V, a holding whose most recent price is in another commodity at
+ * the terminus than on its transaction's date
+ * (regress/unrealized-valuation-commodity-change).  Booking either at its
+ * cost set the holding against the amount that paid for it in an unrealized
+ * row of mixed commodities.  A contribution that the amount expression has
+ * valued already (under -V with --round it values each posting), or that is
+ * in the valuation commodity, stays in the commodity of its valued cost and
+ * is compared.  A cost of zero holds no commodity once valued; it is
+ * compared with any holding that the report values, and not with one that
+ * the report leaves as it is.
+ *
+ * The contribution is valued in the form of a balance, the form the running
+ * total takes once it holds more than one commodity: market() values a lone
+ * annotated amount at its lot price when it finds no market price, but not a
+ * balance, so testing a lone amount would call a lot valuable that the
+ * report leaves unvalued (regress/3227 under -X).  It is the contribution
+ * that is tested, not the posting's amount, since under --basis the running
+ * total holds the cost.  Under --dc each column that holds an amount is
+ * tested against the same column of @p at_cost, and the empty column, which
+ * holds zero, is passed over.
+ */
+bool changed_value_posts::incomparable_at_terminus(post_t& post, const value_t& contribution,
+                                                   const value_t& at_cost) {
+  if (contribution.is_sequence()) {
+    if (!at_cost.is_sequence() || at_cost.as_sequence().size() != contribution.as_sequence().size())
+      return false;
+    bool tested = false;
+    for (std::size_t i = 0; i < contribution.as_sequence().size(); ++i) {
+      const value_t& column(contribution.as_sequence()[i]);
+      if ((!column.is_amount() && !column.is_balance()) || column.is_realzero())
+        continue;
+      if (!incomparable_at_terminus(post, column, at_cost.as_sequence()[i]))
+        return false;
+      tested = true;
+    }
+    return tested;
+  }
+  value_t held = as_balance(contribution);
+  if (held.is_null() || held.is_realzero())
+    return false;
+  const date_t terminus = report.terminus.date();
+  const value_t held_value = calc_as_of(report, post, terminus, held_value_expr, &held);
+  value_t baseline = as_balance(at_cost);
+  if (!baseline.is_null())
+    baseline = calc_as_of(report, post, terminus, held_value_expr, &baseline);
+  if (commodities_of(held_value) == commodities_of(baseline))
+    return false;
+  if (baseline.is_null() || baseline.is_realzero())
+    return held_value == held;
+  return true;
+}
+
+/**
+ * Process a posting, generating revaluations for price changes since the
+ * previous posting.
+ *
+ * Between consecutive postings from different transactions:
+ * 1. Intermediate price changes are scanned and revaluations emitted.
+ * 2. A direct revaluation is generated when using --historical or when
+ *    postings share the same value date.
+ *
+ * The posting is then forwarded downstream, and the current total is
+ * captured as last_total for the next comparison.
+ *
+ * In an accounts report under -V or -X with --unrealized (value_from_cost),
+ * no revaluation is generated between postings; cost_total accumulates each
+ * posting's cost valued on its transaction's date (cost_baseline), and
+ * flush() books the difference from the terminus valuation.
+ */
+void changed_value_posts::operator()(post_t& post) {
+  // Revaluing the running total between postings leaves a balance report
+  // out of balance whenever a transaction does not balance at the market
+  // price of its own date: two lots of one commodity bought on one day at
+  // different costs (the price history keeps one price per timestamp), a
+  // stock split (an earlier report), or a sale balanced at its lot price.  Commit
+  // 75c9c37a5 avoided the last two by skipping the between-posting
+  // revaluation for balance reports, which dropped every price change that
+  // precedes the report's last posting.  Valuing each posting at its cost
+  // avoids all of them: the report total is then the journal's balance at
+  // cost and, when the costs are in the valuation commodity, the unrealized
+  // rows are minus the --gain total.
+  if (value_from_cost) {
+    if (changed_values_only)
+      post.xdata().add_flags(POST_EXT_DISPLAYED);
+    item_handler<post_t>::operator()(post);
+    cost_total += cost_baseline(post);
+    last_post = &post;
+    return;
+  }
+
+  if (last_post) {
+    // Don't generate spurious revaluations when postings are from the same
+    // transaction (e.g., stock splits with multiple prices on the same date).
+    // Within a transaction, postings represent a complete operation.
+    if (last_post->xact != post.xact) {
+      // In plot mode (-j/-J) combined with period mode (-M/--period),
+      // suppress intermediate price entries between periods so that each
+      // period produces exactly one data point for gnuplot (an earlier report).
+      bool suppress_for_plot =
+          report.HANDLED(period_) && (report.HANDLED(amount_data) || report.HANDLED(total_data));
+      if (!for_accounts_report && !historical_prices_only && !suppress_for_plot)
+        output_intermediate_prices(*last_post, post.value_date());
+
+      // Generate direct revaluation when:
+      // 1. Using historical prices (output_intermediate_prices is skipped), OR
+      // 2. Staying on the same date (output_intermediate_prices won't handle it)
+      // When moving between dates with intermediate prices enabled,
+      // output_intermediate_prices handles the revaluation.
+      if (historical_prices_only || last_post->value_date() == post.value_date())
+        output_revaluation(*last_post, post.value_date());
+    }
+  }
+
+  if (changed_values_only)
+    post.xdata().add_flags(POST_EXT_DISPLAYED);
+
+  item_handler<post_t>::operator()(post);
+
+  bind_scope_t bound_scope(report, post);
+  last_total = total_expr.calc(bound_scope);
+  last_post = &post;
+}
+
+/*--- Subtotaling ---*/
+
+/**
+ * Emit a synthetic transaction containing one posting per accumulated
+ * account/commodity pair.
+ *
+ * The synthetic transaction's payee is formatted as a date range (e.g.,
+ * "- 2024/12/31").  If an interval is provided, its boundaries are used;
+ * otherwise, the date range is computed from the component postings.
+ *
+ * @param spec_fmt  Optional strftime format string for the payee date.
+ * @param interval  Optional interval providing start/finish dates.
+ */
+void subtotal_posts::report_subtotal(const char* spec_fmt,
+                                     const optional<date_interval_t>& interval) {
+  if (component_posts.empty())
+    return;
+
+  optional<date_t> range_start = interval ? interval->start : none;
+  optional<date_t> range_finish = interval ? interval->inclusive_end() : none;
+
+  if (!range_start || !range_finish) {
+    for (post_t* post : component_posts) {
+      date_t date = post->date();
+      date_t value_date = post->value_date();
+#if defined(__GNUC__) && __GNUC__ >= 4 && __GNUC_MINOR__ >= 7
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+      if (!range_start || date < *range_start)
+        range_start = date;
+      if (!range_finish || value_date > *range_finish)
+        range_finish = value_date;
+#if defined(__GNUC__) && __GNUC__ >= 4 && __GNUC_MINOR__ >= 7
+#pragma GCC diagnostic pop
+#endif
+    }
+  }
+  component_posts.clear();
+
+  std::ostringstream out_date;
+  // NOLINTBEGIN(bugprone-branch-clone)
+  if (spec_fmt) {
+    out_date << format_date(*range_finish, FMT_CUSTOM, spec_fmt);
+  } else if (date_format) {
+    out_date << "- " << format_date(*range_finish, FMT_CUSTOM, date_format->c_str());
+  } else {
+    out_date << "- " << format_date(*range_finish);
+  }
+  // NOLINTEND(bugprone-branch-clone)
+
+  xact_t& xact = temps.create_xact();
+  xact.payee = out_date.str();
+  xact._date = *range_start;
+
+  for (values_map::value_type& pair : values)
+    handle_value(/* value=              */ pair.second.value,
+                 /* account=            */ pair.second.account,
+                 /* xact=               */ &xact,
+                 /* temps=              */ temps,
+                 /* handler=            */ handler,
+                 /* date=               */ *range_finish,
+                 /* act_date_p=         */ false,
+                 /* total=              */ value_t(),
+                 /* direct_amount=      */ false,
+                 /* mark_visited=       */ false,
+                 /* bidir_link=         */ true,
+                 /* source_post=        */ nullptr,
+                 /* force_virtual=      */ pair.second.is_virtual,
+                 /* force_must_balance= */ pair.second.must_balance);
+
+  values.clear();
+}
+
+/**
+ * Accumulate a posting into the subtotal.
+ *
+ * The posting's amount is evaluated via amount_expr and added to the
+ * values_map entry for its account.  Virtual and non-virtual postings to the
+ * same account are tracked separately (using a sentinel suffix in the key)
+ * so they can be emitted with correct virtual flags in report_subtotal.
+ */
+void subtotal_posts::operator()(post_t& post) {
+  component_posts.push_back(&post);
+
+  account_t* acct = post.reported_account();
+  assert(acct);
+
+  // Evaluate amount_expr before marking the post as compound so that compound
+  // expressions like "(amount, cost)" used by --gain produce values with a
+  // consistent type in the accumulator.  Using post.amount directly causes
+  // multi-commodity accounts to accumulate as BALANCE values; those compound
+  // posts then bypass expression evaluation in calc_posts, which leads to
+  // mismatched sequence lengths in the running total (an earlier report).
+  value_t amount;
+  post.add_to_value(amount, amount_expr);
+
+  post.xdata().compound_value = value_t(post.amount);
+  post.xdata().add_flags(POST_EXT_COMPOUND);
+
+  // Use a composite key to distinguish virtual from non-virtual postings to
+  // the same account.  A sentinel suffix '\x01' is appended for virtual
+  // postings so they accumulate separately and do not trigger the error that
+  // previously fired when the same account appeared with both virtual and
+  // non-virtual postings within a single reporting period (an earlier report).
+  string key = acct->fullname();
+  if (post.has_flags(POST_VIRTUAL))
+    key += '\x01';
+
+  values_map::iterator i = values.find(key);
+  if (i == values.end()) {
+#if DEBUG_ON
+    std::pair<values_map::iterator, bool> result =
+#endif
+        values.insert(values_pair(key, acct_value_t(acct, amount, post.has_flags(POST_VIRTUAL),
+                                                    post.has_flags(POST_MUST_BALANCE))));
+#if DEBUG_ON
+    assert(result.second);
+#endif
+  } else {
+    add_or_set_value((*i).second.value, amount);
+  }
+
+  // If the account for this post is all virtual, mark it as
+  // such, so that `handle_value' can show "(Account)" for accounts
+  // that contain only virtual posts.
+
+  post.reported_account()->xdata().add_flags(ACCOUNT_EXT_AUTO_VIRTUALIZE);
+
+  if (!post.has_flags(POST_VIRTUAL))
+    post.reported_account()->xdata().add_flags(ACCOUNT_EXT_HAS_NON_VIRTUALS);
+  else if (!post.has_flags(POST_MUST_BALANCE))
+    post.reported_account()->xdata().add_flags(ACCOUNT_EXT_HAS_UNB_VIRTUALS);
+}
+
+/*--- Interval (periodic) reporting ---*/
+
+/// Emit the subtotal for one interval period.
+void interval_posts::report_subtotal(const date_interval_t& ival) {
+  if (exact_periods)
+    subtotal_posts::report_subtotal();
+  else
+    subtotal_posts::report_subtotal(nullptr, ival);
+}
+
+namespace {
+struct sort_posts_by_date {
+  bool operator()(post_t* left, post_t* right) const { return left->date() < right->date(); }
+};
+} // namespace
+
+/**
+ * Collect or forward a posting depending on whether intervals have a duration.
+ *
+ * When a duration is present (e.g., monthly), postings are accumulated for
+ * a two-pass sort-then-group in flush().  Without a duration (bare date range),
+ * postings within the range are forwarded immediately.
+ */
+void interval_posts::operator()(post_t& post) {
+  // If there is a duration (such as weekly), we must generate the
+  // report in two passes.  Otherwise, we only have to check whether the
+  // post falls within the reporting period.
+
+  // NOLINTBEGIN(bugprone-branch-clone,bugprone-parent-virtual-call)
+  if (interval.duration) {
+    all_posts.push_back(&post);
+  } else if (interval.find_period(post.date(), align_intervals)) {
+    item_handler<post_t>::operator()(post);
+  }
+  // NOLINTEND(bugprone-branch-clone,bugprone-parent-virtual-call)
+}
+
+/**
+ * Sort all accumulated postings by date and walk through intervals,
+ * subtotaling each period.
+ *
+ * The algorithm:
+ * 1. Sort all_posts by date.
+ * 2. Determine the first interval from the earliest posting (or explicit start).
+ * 3. Walk through postings: those within the current interval are subtotaled;
+ *    when a posting falls outside, the interval is reported and advanced.
+ * 4. Empty intervals generate zero-amount postings when --empty is active.
+ * 5. The last group of postings is reported after the loop.
+ */
+void interval_posts::flush() {
+  if (!interval.duration) {
+    item_handler<post_t>::flush(); // NOLINT(bugprone-parent-virtual-call)
+    return;
+  }
+
+  // Sort all the postings we saw by date ascending
+  std::stable_sort(all_posts.begin(), all_posts.end(), sort_posts_by_date());
+
+  // only if the interval has no start use the earliest post
+  if (!(interval.begin() && interval.find_period(*interval.begin(), align_intervals))) {
+    // Determine the beginning interval.  When --empty is active and a report
+    // begin date was supplied that precedes the first posting, start from that
+    // date so that empty leading periods are counted (important for --average,
+    // which uses the period count as its denominator).  Otherwise fall back to
+    // the earliest posting date as before.
+    date_t anchor;
+    if (generate_empty_posts && begin_of_report_ && !all_posts.empty() &&
+        *begin_of_report_ < all_posts.front()->date())
+      anchor = *begin_of_report_;
+    else if (!all_posts.empty())
+      anchor = all_posts.front()->date();
+    else
+      anchor = date_t(); // empty: nothing to do
+
+    if (!all_posts.empty() && !interval.find_period(anchor, align_intervals))
+      throw_(std::logic_error, _("Failed to find period for interval report"));
+  }
+
+  // Walk the interval forward reporting all posts within each one
+  // before moving on, until we reach the end of all_posts
+  bool saw_posts = false;
+  for (std::deque<post_t*>::iterator i = all_posts.begin(); i != all_posts.end();) {
+    post_t* post(*i);
+
+    DEBUG("filters.interval", "Considering post " << post->date() << " = " << post->amount);
+#if DEBUG_ON
+    DEBUG("filters.interval", "interval is:");
+    debug_interval(interval);
+#endif
+    assert(!interval.finish || post->date() < *interval.finish);
+
+    if (interval.within_period(post->date())) {
+      DEBUG("filters.interval", "Calling subtotal_posts::operator()");
+      subtotal_posts::operator()(*post);
+      ++i;
+      saw_posts = true;
+    } else {
+      if (saw_posts) {
+        DEBUG("filters.interval", "Calling subtotal_posts::report_subtotal()");
+        report_subtotal(interval);
+        saw_posts = false;
+      } else if (generate_empty_posts) {
+        // Generate a null posting, so the intervening periods can be
+        // seen when -E is used, or if the calculated amount ends up
+        // being non-zero
+        xact_t& null_xact = temps.create_xact();
+        null_xact._date = interval.inclusive_end();
+
+        post_t& null_post = temps.create_post(null_xact, empty_account);
+        null_post.add_flags(POST_CALCULATED);
+        null_post.amount = 0L;
+
+        subtotal_posts::operator()(null_post);
+        report_subtotal(interval);
+      }
+
+      DEBUG("filters.interval", "Advancing interval");
+      ++interval;
+    }
+  }
+
+  // If the last postings weren't reported, do so now.
+  if (saw_posts) {
+    DEBUG("filters.interval", "Calling subtotal_posts::report_subtotal() at end");
+    report_subtotal(interval);
+  }
+
+  // Generate trailing empty periods up to the report end date when --empty
+  // is active and --end was specified.  This mirrors the leading-period
+  // logic that uses begin_of_report_ to anchor the start.
+  if (generate_empty_posts && end_of_report_) {
+    ++interval;
+    while (interval.start && *interval.start < *end_of_report_) {
+      DEBUG("filters.interval", "Generating trailing empty post for " << *interval.start);
+
+      xact_t& null_xact = temps.create_xact();
+      null_xact._date = interval.inclusive_end();
+
+      post_t& null_post = temps.create_post(null_xact, empty_account);
+      null_post.add_flags(POST_CALCULATED);
+      null_post.amount = 0L;
+
+      subtotal_posts::operator()(null_post);
+      report_subtotal(interval);
+
+      ++interval;
+    }
+  }
+
+  // Tell our parent class to flush
+  subtotal_posts::flush();
+}
+
+namespace {
+struct create_post_from_amount {
+  post_handler_ptr handler;
+  xact_t& xact;
+  account_t& balance_account;
+  temporaries_t& temps;
+
+  explicit create_post_from_amount(post_handler_ptr _handler, xact_t& _xact,
+                                   account_t& _balance_account, temporaries_t& _temps)
+      : handler(std::move(_handler)), xact(_xact), balance_account(_balance_account),
+        temps(_temps) {
+    TRACE_CTOR(create_post_from_amount, "post_handler_ptr, xact_t&, account_t&, temporaries_t&");
+  }
+  create_post_from_amount(const create_post_from_amount& other)
+      : handler(other.handler), xact(other.xact), balance_account(other.balance_account),
+        temps(other.temps) {
+    TRACE_CTOR(create_post_from_amount, "copy");
+  }
+  ~create_post_from_amount() noexcept { TRACE_DTOR(create_post_from_amount); }
+
+  void operator()(const amount_t& amount) {
+    if (amount.is_zero())
+      return;
+    post_t& balance_post = temps.create_post(xact, &balance_account);
+    balance_post.amount = -amount;
+    (*handler)(balance_post);
+  }
+};
+} // namespace
+
+/*--- Equity conversion ---*/
+
+/**
+ * Emit accumulated postings as equity opening balances.
+ *
+ * For each account with a non-zero balance, a posting is created.  A
+ * balancing posting to Equity:Opening Balances is emitted for the total.
+ * Virtual postings that don't require balancing are excluded from the
+ * equity total.
+ */
+void posts_as_equity::report_subtotal() {
+  date_t finish;
+  for (post_t* post : component_posts) {
+    date_t date = post->date();
+    if (!is_valid(finish) || date > finish)
+      finish = date;
+  }
+  component_posts.clear();
+
+  xact_t& xact = temps.create_xact();
+  xact.payee = _("Opening Balances");
+  xact._date = finish;
+
+  const bool invert = report.HANDLED(invert);
+
+  value_t total = 0L;
+  for (values_map::value_type& pair : values) {
+    value_t value(pair.second.value.strip_annotations(report.what_to_keep()));
+    if (unround)
+      value.in_place_unround();
+    if (invert)
+      value.in_place_negate();
+    if (!value.is_zero()) {
+      if (value.is_balance()) {
+        value.as_balance_lval().map_sorted_amounts([&](const amount_t& amt) {
+          if (!amt.is_zero())
+            handle_value(/* value=              */ amt,
+                         /* account=            */ pair.second.account,
+                         /* xact=               */ &xact,
+                         /* temps=              */ temps,
+                         /* handler=            */ handler,
+                         /* date=               */ finish,
+                         /* act_date_p=         */ false,
+                         /* total=              */ value_t(),
+                         /* direct_amount=      */ false,
+                         /* mark_visited=       */ false,
+                         /* bidir_link=         */ true,
+                         /* source_post=        */ nullptr,
+                         /* force_virtual=      */ pair.second.is_virtual,
+                         /* force_must_balance= */ pair.second.must_balance);
+        });
+      } else {
+        handle_value(/* value=              */ value.to_amount(),
+                     /* account=            */ pair.second.account,
+                     /* xact=               */ &xact,
+                     /* temps=              */ temps,
+                     /* handler=            */ handler,
+                     /* date=               */ finish,
+                     /* act_date_p=         */ false,
+                     /* total=              */ value_t(),
+                     /* direct_amount=      */ false,
+                     /* mark_visited=       */ false,
+                     /* bidir_link=         */ true,
+                     /* source_post=        */ nullptr,
+                     /* force_virtual=      */ pair.second.is_virtual,
+                     /* force_must_balance= */ pair.second.must_balance);
+      }
+    }
+
+    if (!pair.second.is_virtual || pair.second.must_balance)
+      total += value;
+  }
+  values.clear();
+
+  // This last part isn't really needed, since an Equity:Opening
+  // Balances posting with a null amount will automatically balance with
+  // all the other postings generated.  But it does make the full
+  // balancing amount clearer to the user.
+  if (!total.is_zero()) {
+    create_post_from_amount post_creator(handler, xact, *balance_account, temps);
+    if (total.is_balance())
+      total.as_balance_lval().map_sorted_amounts(post_creator);
+    else
+      post_creator(total.to_amount());
+  }
+}
+
+/*--- By-payee subtotaling ---*/
+
+/// Flush each payee's subtotal_posts instance and forward results downstream.
+void by_payee_posts::flush() {
+  for (payee_subtotals_map::value_type& pair : payee_subtotals)
+    pair.second->report_subtotal(pair.first.c_str());
+
+  item_handler<post_t>::flush();
+
+  payee_subtotals.clear();
+}
+
+/// Route each posting to the subtotal_posts instance for its payee.
+void by_payee_posts::operator()(post_t& post) {
+  payee_subtotals_map::iterator i = payee_subtotals.find(post.payee());
+  if (i == payee_subtotals.end()) {
+    payee_subtotals_pair temp(
+        post.payee(), std::shared_ptr<subtotal_posts>(new subtotal_posts(handler, amount_expr)));
+    auto [iter, inserted] = payee_subtotals.insert(temp);
+
+    assert(inserted);
+    if (!inserted)
+      return;
+    i = iter;
+  }
+
+  (*(*i).second)(post);
+}
+
+/*--- Detail transfer ---*/
+
+/**
+ * Rewrite one element (date, account, or payee) of a posting based on an expression.
+ *
+ * A temporary copy of the posting and its transaction is created.  The
+ * expression is evaluated in the posting's scope, and the result replaces
+ * the designated element:
+ * - SET_DATE: the posting's date is overridden.
+ * - SET_ACCOUNT: the expression result is prepended to the account hierarchy.
+ * - SET_ACCOUNT_REPLACE: the expression result replaces the account entirely.
+ * - SET_PAYEE: the transaction payee is replaced.
+ */
+void transfer_details::operator()(post_t& post) {
+  xact_t& xact = temps.copy_xact(*post.xact);
+  xact._date = post.date();
+
+  post_t& temp = temps.copy_post(post, xact);
+  temp.set_state(post.state());
+
+  bind_scope_t bound_scope(scope, temp);
+  value_t substitute(expr.calc(bound_scope));
+
+  if (!substitute.is_null()) {
+    switch (which_element) {
+    case SET_DATE:
+      temp._date = substitute.to_date();
+      break;
+
+    case SET_ACCOUNT:
+    case SET_ACCOUNT_REPLACE: {
+      string account_name = substitute.to_string();
+
+      // When the expression result ends with ':', the tag was not found.
+      // Try evaluating the prefix as a built-in property (e.g., payee,
+      // commodity) so that --pivot works with properties, not just tags.
+      if (!account_name.empty() && account_name.back() == ':') {
+        string prop_name = account_name.substr(0, account_name.length() - 1);
+        try {
+          expr_t prop_expr(prop_name);
+          value_t prop_val = prop_expr.calc(bound_scope);
+          if (!prop_val.is_null()) {
+            string prop_str = prop_val.to_string();
+            if (!prop_str.empty())
+              account_name = prop_name + ":" + prop_str;
+          }
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+          // Not a built-in property; leave account_name as-is so the
+          // posting passes through unchanged.
+        }
+      }
+
+      if (!account_name.empty() && account_name[account_name.length() - 1] != ':') {
+        account_t* prev_account = temp.account;
+        temp.account->remove_post(&temp);
+
+        // SET_ACCOUNT prepends the expression result to the original account
+        // hierarchy, while SET_ACCOUNT_REPLACE drops the original account
+        // entirely (for --pivot-only, an earlier report).
+        if (which_element == SET_ACCOUNT) {
+          account_name += ':';
+          account_name += prev_account->fullname();
+        }
+
+        std::list<string> account_names;
+        split_string(account_name, ':', account_names);
+        temp.account = create_temp_account_from_path(account_names, temps, xact.journal->master);
+        temp.account->add_post(&temp);
+
+        temp.account->add_flags(prev_account->flags());
+        if (prev_account->has_xdata())
+          temp.account->xdata().add_flags(prev_account->xdata().flags());
+      }
+      break;
+    }
+
+    case SET_PAYEE:
+      xact.payee = substitute.to_string();
+      break;
+    }
+  }
+
+  item_handler<post_t>::operator()(temp);
+}
+
+/*--- Day-of-week subtotaling ---*/
+
+/**
+ * Subtotal each day's accumulated postings and emit them with the
+ * abbreviated day name as the payee (format "%As").
+ */
+void day_of_week_posts::flush() {
+  for (int i = 0; i < 7; i++) {
+    for (post_t* post : days_of_the_week[i])
+      subtotal_posts::operator()(*post);
+    subtotal_posts::report_subtotal("%As");
+    days_of_the_week[i].clear();
+  }
+
+  subtotal_posts::flush();
+}
+
+/*--- Synthetic posting generation (budget and forecast) ---*/
+
+/**
+ * Decompose periodic transactions into individual pending postings.
+ *
+ * Each posting from each periodic transaction is paired with the
+ * transaction's date interval and added to the pending_posts list.
+ * Auto-generated postings (ITEM_GENERATED without POST_CALCULATED) are
+ * skipped because they lack a valid xact back-pointer.
+ */
+void generate_posts::add_period_xacts(period_xacts_list& period_xacts) {
+  for (period_xact_t* xact : period_xacts)
+    for (post_t* post : xact->posts)
+      // Skip auto-transaction-generated posts (ITEM_GENERATED without
+      // POST_CALCULATED); they have no xact back-pointer and should not
+      // produce independent forecast/budget entries.
+      if (!post->has_flags(ITEM_GENERATED) || post->has_flags(POST_CALCULATED)) {
+        if (xact->period.duration) {
+          add_post(xact->period, *post);
+        } else {
+          // Default to monthly when no duration is specified (an earlier report).
+          date_interval_t period(xact->period);
+          period.duration = date_duration_t(date_duration_t::MONTHS, 1);
+          add_post(period, *post);
+        }
+      }
+}
+
+/// Add a single periodic posting to the pending list.
+void generate_posts::add_post(const date_interval_t& period, post_t& post) {
+  pending_posts.push_back(pending_posts_pair(period, &post));
+}
+
+/**
+ * Generate budget postings for all pending periodic postings up to @p date.
+ *
+ * First, expired periodic postings (whose finish date has passed) are cleaned
+ * up.  Then, for each remaining periodic posting whose next occurrence is at
+ * or before @p date, a synthetic "Budget transaction" posting with a negated
+ * amount is emitted.  The loop repeats until no more budget items can be
+ * reported (since advancing one period may reveal additional occurrences).
+ */
+void budget_posts::report_budget_items(const date_t& date) {
+  { // Cleanup pending items that finished before date
+    // We have to keep them until the last day they apply because operator() needs them to see if a
+    // posting is budgeted or not
+    std::list<pending_posts_list::iterator> posts_to_erase;
+    for (pending_posts_list::iterator i = pending_posts.begin(); i != pending_posts.end(); i++) {
+      pending_posts_list::value_type& pair(*i);
+      if (pair.first.finish && !pair.first.start && pair.first.finish < date) {
+        posts_to_erase.push_back(i);
+      }
+    }
+    for (pending_posts_list::iterator& i : posts_to_erase)
+      pending_posts.erase(i);
+  }
+
+  if (pending_posts.size() == 0)
+    return;
+
+  bool reported;
+  do {
+    reported = false;
+    for (pending_posts_list::iterator i = pending_posts.begin(); i != pending_posts.end(); i++) {
+      pending_posts_list::value_type& pair(*i);
+
+      if (pair.first.finish && !pair.first.start)
+        continue; // skip expired posts
+
+      optional<date_t> begin = pair.first.start;
+      if (!begin) {
+        optional<date_t> range_begin;
+        if (pair.first.range)
+          range_begin = pair.first.range->begin();
+
+        DEBUG("budget.generate", "Finding period for pending post");
+        if (!pair.first.find_period(range_begin ? *range_begin : (origin ? *origin : date)))
+          continue;
+        if (!pair.first.start)
+          throw_(std::logic_error, _("Failed to find period for periodic transaction"));
+        begin = pair.first.start;
+      }
+
+#if DEBUG_ON
+      DEBUG("budget.generate", "begin = " << *begin);
+      DEBUG("budget.generate", "date  = " << date);
+      if (pair.first.finish)
+        DEBUG("budget.generate", "pair.first.finish = " << *pair.first.finish);
+#endif
+
+      if (*begin <= date && (!pair.first.finish || *begin < *pair.first.finish)) {
+        post_t& post = *pair.second;
+
+        ++pair.first;
+        DEBUG("budget.generate", "Reporting budget for " << post.reported_account()->fullname());
+
+        xact_t& xact = temps.create_xact();
+        xact.payee = _("Budget transaction");
+        xact._date = begin;
+
+        post_t& temp = temps.copy_post(post, xact);
+        temp.add_flags(ITEM_GENERATED);
+        temp.amount.in_place_negate();
+
+        if (flags & BUDGET_WRAP_VALUES) {
+          value_t seq;
+          seq.push_back(0L);
+          seq.push_back(temp.amount);
+
+          temp.xdata().compound_value = seq;
+          temp.xdata().add_flags(POST_EXT_COMPOUND);
+        }
+
+        item_handler<post_t>::operator()(temp);
+
+        reported = true;
+      }
+    }
+  } while (reported);
+}
+
+/**
+ * Process a real posting against the budget.
+ *
+ * Determines whether the posting's account (or any ancestor) matches a
+ * pending budget account.  Based on the flags:
+ * - BUDGET_BUDGETED: generate budget items up to this date, then forward
+ *   the posting (showing actual vs. budget).
+ * - BUDGET_UNBUDGETED: forward only non-budget postings, optionally wrapping
+ *   values with a VOID budget slot.
+ */
+void budget_posts::operator()(post_t& post) {
+  bool post_in_budget = false;
+
+  for (pending_posts_list::value_type& pair : pending_posts) {
+    for (account_t* acct = post.reported_account(); acct; acct = acct->parent) {
+      if (acct == (*pair.second).reported_account()) {
+        post_in_budget = true;
+        // Report the post as if it had occurred in the parent account.
+        if (post.reported_account() != acct)
+          post.set_reported_account(acct);
+        goto handle;
+      }
+    }
+  }
+
+handle:
+  if (post_in_budget && flags & BUDGET_BUDGETED) {
+    report_budget_items(post.date());
+    item_handler<post_t>::operator()(post);
+  } else if (!post_in_budget && flags & BUDGET_UNBUDGETED) {
+    if (flags & BUDGET_WRAP_VALUES) {
+      // Wrap the unbudgeted post's value so that the budget slot is VOID
+      // rather than the 0 produced by the amount expression "(amount, 0)".
+      // VOID displays as blank in the budget column, correctly indicating
+      // that no budget exists for this account (an earlier report).
+      value_t seq;
+      seq.push_back(post.amount);
+      seq.push_back(value_t());
+
+      post.xdata().compound_value = seq;
+      post.xdata().add_flags(POST_EXT_COMPOUND);
+    }
+    item_handler<post_t>::operator()(post);
+  }
+}
+
+/// Generate remaining budget items up to the terminus and flush downstream.
+void budget_posts::flush() {
+  if (flags & BUDGET_BUDGETED)
+    report_budget_items(terminus);
+
+  item_handler<post_t>::flush();
+}
+
+/**
+ * Add a periodic posting for forecasting, initializing its interval.
+ *
+ * Unlike generate_posts::add_post, this override initializes the interval
+ * via find_period and advances it past all fully-elapsed historical periods
+ * so that only the current and future periods are generated during flush().
+ *
+ * Handles three cases:
+ *  - Normal: period contains CURRENT_DATE -> advance past elapsed periods
+ *  - Future: period starts after CURRENT_DATE -> keep as-is for flush()
+ *  - Expired: period finished before CURRENT_DATE -> silently drop
+ */
+void forecast_posts::add_post(const date_interval_t& period, post_t& post) {
+  date_interval_t i(period);
+
+  // Try to initialize and position the interval at CURRENT_DATE.
+  if (!i.start)
+    i.find_period(CURRENT_DATE());
+
+  // If stabilization failed entirely, nothing to forecast.
+  if (!i.start)
+    return;
+
+  // Drop intervals whose finish date is entirely in the past.
+  if (i.finish && CURRENT_DATE() > *i.finish)
+    return;
+
+  generate_posts::add_post(i, post);
+
+  // Advance the stored interval past all fully-elapsed periods, keeping
+  // the period that contains CURRENT_DATE() so the current period's
+  // forecast is included.
+  date_interval_t& stored = pending_posts.back().first;
+  if (!stored.next)
+    stored.stabilize(CURRENT_DATE());
+
+  // For future-start periods (start > CURRENT_DATE), the loop below
+  // is a no-op, which is correct: flush() will emit the first posting
+  // at start (the future from-date).
+  while (stored.next && *stored.next <= CURRENT_DATE())
+    ++stored;
+}
+
+/**
+ * Generate all forecast postings into the future.
+ *
+ * Iterates through pending periodic postings, generating synthetic postings
+ * in date order.  All postings sharing the same earliest start date are
+ * generated as a group before evaluating the continuation predicate.  This
+ * prevents a same-date posting that temporarily fails the predicate from
+ * permanently removing a periodic transaction.
+ *
+ * The continuation predicate is evaluated after each posting is submitted
+ * downstream, so that calc_posts has updated the running total.  This
+ * supports both date-based predicates (e.g., 'd<[2024/09/01]') and
+ * value-based predicates (e.g., 'T>={0}') that depend on the accumulated
+ * total.  The downstream filter_posts(forecast_while) in chain.cc provides
+ * additional filtering at the output level.
+ *
+ * A periodic posting is removed from consideration when:
+ * - Its start date exceeds forecast_years beyond the last generated date, or
+ * - Its group's last matching posting fails the continuation predicate, or
+ * - Its interval has no more occurrences.
+ */
+void forecast_posts::flush() {
+  date_t last = CURRENT_DATE();
+
+  // If there are period transactions to apply in a continuing series until
+  // the forecast condition is met, generate those transactions now.  Note
+  // that no matter what, we abandon forecasting beyond the next 5 years.
+  //
+  // It works like this:
+  //
+  // Earlier, in forecast_posts::add_period_xacts, we cut up all the periodic
+  // transactions into their components postings, so that we have N "periodic
+  // postings".  For example, if the user had this:
+  //
+  // ~ daily
+  //   Expenses:Food       $10
+  //   Expenses:Auto:Gas   $20
+  // ~ monthly
+  //   Expenses:Food       $100
+  //   Expenses:Auto:Gas   $200
+  //
+  // We now have 4 periodic postings in `pending_posts'.
+  //
+  // Each periodic postings gets its own copy of its parent transaction's
+  // period, which is modified as we go.  This is found in the second member
+  // of the pending_posts_list for each posting.
+  //
+  // The algorithm below works by iterating through the N periodic postings
+  // over and over, until each of them meets the termination criteria for the
+  // forecast and is removed from the set.
+
+  while (pending_posts.size() > 0) {
+    // Find the earliest start date among all pending postings.
+    pending_posts_list::iterator least = pending_posts.begin();
+    for (pending_posts_list::iterator i = ++pending_posts.begin(); i != pending_posts.end(); i++) {
+      assert((*i).first.start);
+      assert((*least).first.start);
+      if (*(*i).first.start < *(*least).first.start)
+        least = i;
+    }
+
+    date_t earliest_date = *(*least).first.start;
+
+    // Collect all pending postings that share this earliest start date,
+    // so they can be generated and evaluated as a group.
+    std::list<pending_posts_list::iterator> same_date;
+    for (pending_posts_list::iterator i = pending_posts.begin(); i != pending_posts.end(); i++) {
+      if (*(*i).first.start == earliest_date)
+        same_date.push_back(i);
+    }
+
+    // Check the 5-year safety limit.  Only applies when the earliest
+    // date is beyond last (CURRENT_DATE); when including the current
+    // period, start may precede CURRENT_DATE, which is not a concern.
+    if (earliest_date > last && static_cast<std::size_t>((earliest_date - last).days()) >
+                                    static_cast<std::size_t>(365U) * forecast_years) {
+      DEBUG("filters.forecast",
+            "Forecast transaction exceeds " << forecast_years << " years beyond today");
+      for (auto& it : same_date)
+        pending_posts.erase(it);
+      continue;
+    }
+
+    // Generate all postings in this same-date group and submit them to
+    // the downstream pipeline.  The continuation predicate is evaluated
+    // on the LAST generated posting after the entire group has been
+    // processed, so that the cumulative effect of all same-date postings
+    // determines termination.  This prevents a posting that temporarily
+    // causes the running total to fail the predicate from permanently
+    // removing periodic transactions that would otherwise continue (an earlier report).
+    //
+    // For value-based predicates (e.g. "T>={0}"), the running total is
+    // only meaningful after calc_posts has processed the posting, which
+    // requires submission to the downstream pipeline first.  For
+    // date-based predicates (e.g. "d<[2024/09/01]"), dates are always
+    // available so evaluation is straightforward.
+    //
+    // The downstream filter_posts(forecast_while) in chain.cc provides
+    // additional filtering at the output level, preventing any individual
+    // postings that fail the predicate from reaching the output.
+    std::vector<post_t*> generated;
+    for (auto& it : same_date) {
+      post_t& post = *(*it).second;
+      xact_t& xact = temps.create_xact();
+      xact.payee = _("Forecast transaction");
+      xact._date = earliest_date;
+      post_t& temp = temps.copy_post(post, xact);
+      temp.add_flags(ITEM_GENERATED);
+
+      DEBUG("filters.forecast", "Forecast transaction: " << temp.date() << " "
+                                                         << temp.account->fullname() << " "
+                                                         << temp.amount);
+
+      // Submit the generated posting to the downstream pipeline.
+      item_handler<post_t>::operator()(temp);
+      generated.push_back(&temp);
+    }
+
+    // Evaluate the continuation predicate on the last generated posting
+    // whose running total was actually computed by calc_posts (indicated
+    // by POST_EXT_VISITED).  For register reports with account filters,
+    // only postings matching the filter reach calc_posts, so evaluating
+    // on a non-matching posting would see a void display_total and
+    // incorrectly terminate value-based predicates (an earlier report).
+    //
+    // If no posting was visited (e.g., all filtered out, or accounts
+    // report), fall back to the last posting — date-based predicates
+    // still work, and value-based predicates without a running total
+    // correctly terminate (no meaningful total to evaluate).
+    bool group_failed = false;
+    if (!generated.empty()) {
+      post_t* check_post = generated.back();
+      for (auto it = generated.rbegin(); it != generated.rend(); ++it) {
+        if ((*it)->has_xdata() && (*it)->xdata().has_flags(POST_EXT_VISITED)) {
+          check_post = *it;
+          break;
+        }
+      }
+      bind_scope_t bound_scope(context, *check_post);
+      if (!pred(bound_scope)) {
+        DEBUG("filters.forecast", "  group fails continuation criteria");
+        group_failed = true;
+        // Remove POST_EXT_VISITED from all generated postings so
+        // accounts reports don't count them in their totals.
+        for (post_t* p : generated) {
+          if (p->has_xdata())
+            p->xdata().drop_flags(POST_EXT_VISITED);
+        }
+      }
+    }
+
+    // If the group failed the predicate, remove all postings in the
+    // group from future consideration.
+    if (group_failed) {
+      for (auto& it : same_date)
+        pending_posts.erase(it);
+      continue;
+    }
+
+    // Advance all postings in the group to their next period, removing
+    // any that have exhausted their intervals.
+    for (auto& it : same_date) {
+      ++(*it).first;
+      if (!(*it).first.start) {
+        pending_posts.erase(it);
+      }
+    }
+  }
+
+  item_handler<post_t>::flush();
+}
+
+/*--- Tag injection ---*/
+
+/**
+ * Construct the inject_posts handler by parsing the comma-separated tag list.
+ *
+ * Each tag name is split by ':' to form an account path, and a temporary
+ * account is created for it.  The tags_list stores each tag name paired with
+ * its target account and a set tracking which transactions have already been
+ * injected (to avoid duplicates).
+ */
+inject_posts::inject_posts(post_handler_ptr handler, const string& tag_list, account_t* master)
+    : item_handler<post_t>(std::move(handler)) {
+  std::vector<string> tags;
+  boost::split(tags, tag_list, boost::is_any_of(","));
+
+  for (const string& tag : tags) {
+    if (tag.empty())
+      continue;
+    std::list<string> account_names;
+    split_string(tag, ':', account_names);
+
+    account_t* account = create_temp_account_from_path(account_names, temps, master);
+    account->add_flags(ACCOUNT_GENERATED);
+
+    tags_list.push_back(tags_list_pair(tag, tag_mapping_pair(account, tag_injected_set())));
+  }
+
+  TRACE_CTOR(inject_posts, "post_handler_ptr, string, account_t *");
+}
+
+/**
+ * For each configured tag, check whether the posting or its transaction
+ * carries that tag.  If found, inject a synthetic posting with the tag's
+ * value as the amount, then forward the original posting.
+ */
+void inject_posts::operator()(post_t& post) {
+  for (tags_list_pair& pair : tags_list) {
+    std::optional<value_t> tag_value = post.get_tag(pair.first, false);
+    // When checking if the transaction has the tag, only inject once
+    // per transaction.
+    if (!tag_value && pair.second.second.find(post.xact) == pair.second.second.end() &&
+        (tag_value = post.xact->get_tag(pair.first)))
+      pair.second.second.insert(post.xact);
+
+    if (tag_value) {
+      xact_t& xact = temps.copy_xact(*post.xact);
+      xact._date = post.date();
+      xact.add_flags(ITEM_GENERATED);
+      post_t& temp = temps.copy_post(post, xact);
+
+      temp.account = pair.second.first;
+      temp.amount = tag_value->to_amount();
+      temp.add_flags(ITEM_GENERATED);
+
+      item_handler<post_t>::operator()(temp);
+    }
+  }
+
+  item_handler<post_t>::operator()(post);
+}
+
+/*--- Payee/account rewriting ---*/
+
+/**
+ * Apply payee and account rewrite rules from the journal to each posting.
+ *
+ * Checks the posting against all payee_rewrite_mappings (matching on the
+ * transaction payee) and account_rewrite_mappings (matching on the account
+ * fullname).  If either matches, a temporary copy is created with the
+ * rewritten payee and/or account.  Non-matching postings pass through
+ * unchanged.
+ */
+void rewrite_posts::operator()(post_t& post) {
+  journal_t* journal = report.session.journal.get();
+
+  // Check whether any payee or account rewrite rule matches this posting.
+  string new_payee;
+  for (const payee_rewrite_mapping_t& pair : journal->payee_rewrite_mappings) {
+    if (pair.first.match(post.xact->payee)) {
+      new_payee = pair.second;
+      break;
+    }
+  }
+
+  string new_account;
+  for (const account_rewrite_mapping_t& pair : journal->account_rewrite_mappings) {
+    if (pair.first.match(post.account->fullname())) {
+      new_account = pair.second;
+      break;
+    }
+  }
+
+  // If neither rule matched, forward the original posting unchanged.
+  if (new_payee.empty() && new_account.empty()) {
+    item_handler<post_t>::operator()(post);
+    return;
+  }
+
+  // At least one rule matched: create a temporary copy and apply rewrites.
+  xact_t& xact = temps.copy_xact(*post.xact);
+  xact._date = post.date();
+  post_t& temp = temps.copy_post(post, xact);
+  temp.set_state(post.state());
+
+  if (!new_payee.empty())
+    xact.payee = new_payee;
+
+  if (!new_account.empty()) {
+    account_t* prev_account = temp.account;
+    temp.account->remove_post(&temp);
+
+    std::list<string> account_names;
+    split_string(new_account, ':', account_names);
+    temp.account = create_temp_account_from_path(account_names, temps, journal->master);
+    temp.account->add_post(&temp);
+
+    temp.account->add_flags(prev_account->flags());
+    if (prev_account->has_xdata())
+      temp.account->xdata().add_flags(prev_account->xdata().flags());
+  }
+
+  item_handler<post_t>::operator()(temp);
+}
+
+} // namespace abacus

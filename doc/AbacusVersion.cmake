@@ -1,0 +1,5 @@
+set(Abacus_VERSION_MAJOR 1)
+set(Abacus_VERSION_MINOR 0)
+set(Abacus_VERSION_PATCH 0)
+set(Abacus_VERSION_PRERELEASE "")
+set(Abacus_VERSION_DATE  20260930)
