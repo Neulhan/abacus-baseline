@@ -841,7 +841,7 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
             while i < all.len() {
                 let p = all[i];
                 let d = j.post_date(p);
-                if iv.start.map_or(true, |s| d >= s) && iv.finish.map_or(true, |f| d < f) {
+                if iv.start.map_or(false, |s| d >= s) && iv.end_of_duration.map_or(true, |f| d < f) {
                     let post = &j.posts[p];
                     let name = j.accounts[post.account].fullname.clone();
                     let mut key = name.clone();
@@ -864,6 +864,9 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
                         saw = false;
                     }
                     iv.incr()?;
+                    if iv.start.is_none() {
+                        break;
+                    }
                 }
             }
             if saw {
@@ -955,6 +958,9 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
     let disp = if handled("display") { Some(predicate(&optval("display"))?) } else { None };
     let only = if handled("only") { Some(predicate(&optval("only"))?) } else { None };
     for r in rows {
+        if !handled("empty") && display_value(&r.amount).is_zero() {
+            continue;
+        }
         if let Some(e) = &only {
             if !eval_expr(e, &RowEnv { j, r: &r })?.to_boolean()? {
                 continue;
@@ -1050,16 +1056,13 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
                     _ => None,
                 })
             };
-            add_error_context("While handling posting from streamed input:");
-            let s = crate::fmt::expand(use_f, &env, &letter);
-            let s = match s {
+            let s = match crate::fmt::expand(use_f, &env, &letter) {
                 Ok(s) => s,
                 Err(e) => {
-                    // context order: calc format, evaluating, then handling
+                    add_error_context("While handling posting from streamed input:");
                     return Err(e);
                 }
             };
-            let _ = error_context();
             out.push_str(&s);
         } else {
             out.push_str(&row_text(&r, &c, first, false));
