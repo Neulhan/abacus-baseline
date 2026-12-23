@@ -160,7 +160,7 @@ impl Q {
                 if whole % 2 == 1 {
                     whole += 1;
                 }
-            } else {
+            } else if float_rounds_up(self.n.abs(), dd) {
                 whole += 1;
             }
         }
@@ -181,4 +181,24 @@ impl Q {
     pub fn to_f64(&self) -> f64 {
         self.n as f64 / self.d as f64
     }
+}
+
+/// Whether the binary float nearest to n/d (with the precision the original uses for
+/// formatting) lies above the exact value.
+fn float_rounds_up(n: i128, d: i128) -> bool {
+    let bits = |v: i128| 128 - (v as u128).leading_zeros() as i64;
+    let p = bits(n) + bits(d) + 2 * 6 * 64;
+    let n = n as u128;
+    let d = d as u128;
+    let q = n / d;
+    let mut r = n % d;
+    let mut have: i64 = if q > 0 { 128 - q.leading_zeros() as i64 } else { 0 };
+    while have < p {
+        r *= 2;
+        let bit = if r >= d { r -= d; 1 } else { 0 };
+        if have > 0 || bit == 1 {
+            have += 1;
+        }
+    }
+    r * 2 > d
 }

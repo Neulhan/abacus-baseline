@@ -1149,6 +1149,57 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
         }
         rows = out_rows;
     }
+    // rounding adjustments (display_filter_posts::output_rounding)
+    {
+        let default_exprs = !(handled("basis") || handled("price") || handled("gain") || handled("historical") || handled("dc") || handled("amount") || handled("unround") || handled("round"));
+        let show_rounding = !handled("no_rounding") && (handled("market") || handled("exchange") || handled("revalued") || (!handled("base") && default_exprs));
+        fn disp_round(v: &Value) -> Value {
+            match v {
+                Value::Amount(a) => Value::Amount(if a.has_commodity() { a.roundto(comm_prec(a.comm) as i32) } else { a.clone() }),
+                Value::Balance(b) => {
+                    let mut nb = Balance::new();
+                    for a in &b.amounts {
+                        let _ = nb.add_amount(&if a.has_commodity() { a.roundto(comm_prec(a.comm) as i32) } else { a.clone() });
+                    }
+                    let mut v = Value::Balance(nb);
+                    v.simplify();
+                    v
+                }
+                o => o.clone(),
+            }
+        }
+        let mut res: Vec<RPost> = vec![];
+        let mut last = Value::Void;
+        for r in rows {
+            if r.post.is_none() && r.account == "<Revalued>" {
+                last = display_value(&r.total);
+                res.push(r);
+                continue;
+            }
+            let amt = display_value(&r.amount);
+            if !amt.is_zero() {
+                let nt = display_value(&r.total);
+                if show_rounding && !last.is_null() {
+                    let mut precise = disp_round(&nt);
+                    precise.sub(&disp_round(&amt))?;
+                    let mut diff = precise.clone();
+                    diff.sub(&last)?;
+                    if !diff.is_zero() {
+                        let mut d = diff;
+                        d.simplify();
+                        let mut p = precise;
+                        p.simplify();
+                        res.push(RPost { post: None, xkey: r.xkey, date: r.date, payee: r.payee.clone(), account: "<Adjustment>".to_string(), acct_id: None, amount: d, total: p, virt: false, must_balance: false, payee_changed: false, depth: 0, generated: true });
+                    }
+                }
+                last = nt;
+                res.push(r);
+            } else if handled("empty") {
+                res.push(r);
+            }
+        }
+        rows = res;
+    }
     // hide zero collapsed rows
     // display / only filters
     let mut shown: Vec<RPost> = vec![];
