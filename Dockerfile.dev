@@ -1,0 +1,5 @@
+FROM rust:1.97.1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends cmake \
+  libboost-date-time-dev libboost-iostreams-dev libboost-regex-dev \
+  libgmp-dev libmpfr-dev libedit-dev
+WORKDIR /work

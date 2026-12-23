@@ -144,3 +144,7 @@ tasks/
 # Semantic-bisimulation artifacts (regenerable, tuple-pinned)
 test/semantic/artifacts/
 test/semantic/generated/
+
+# 해커톤
+rust/target/
+/build/

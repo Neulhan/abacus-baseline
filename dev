@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 채점 환경과 같은 컨테이너에서 명령을 실행한다.
+exec docker run --rm -i --platform linux/amd64 \
+  -v "$(cd "$(dirname "$0")" && pwd)":/work \
+  -v abacus-cargo:/usr/local/cargo/registry \
+  -w /work -e TZ abacus-dev "$@"
