@@ -1579,7 +1579,7 @@ fn edge_point(p: &Pool, a: usize, b: usize, moment: DateTime, oldest: Option<Dat
 
 pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, oldest: Option<DateTime>) -> Option<PricePoint> {
     let src = comm_referent(source);
-    with_pool(|p| {
+    let res: FpRes = with_pool(|p| {
         match target {
             None => {
                 let mut most_recent = moment;
@@ -1608,12 +1608,12 @@ pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, olde
                         }
                     }
                 }
-                price.map(|pr| PricePoint { when: most_recent, price: pr })
+                FpRes::Done(price.map(|pr| PricePoint { when: most_recent, price: pr }))
             }
             Some(t) => {
                 let tgt = p.comms[t].referent;
                 if src == tgt {
-                    return None;
+                    return FpRes::Done(None);
                 }
                 // direct edge
                 if let Some((pt, _)) = edge_point(p, src, tgt, moment, oldest) {
@@ -1622,7 +1622,7 @@ pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, olde
                         pr = pr.inverted();
                     }
                     pr.comm = t;
-                    return Some(PricePoint { when: pt.when, price: pr });
+                    return FpRes::Done(Some(PricePoint { when: pt.when, price: pr }));
                 }
                 // minimax-staleness path search (dijkstra with max combine)
                 let mut nodes: Vec<usize> = vec![];
@@ -1662,14 +1662,15 @@ pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, olde
                     }
                 }
                 if !pred.contains_key(&tgt) {
-                    return None;
+                    return FpRes::Done(None);
                 }
                 let mut price: Option<Amount> = None;
+                let mut steps: Vec<(Amount, bool)> = vec![];
                 let mut least_recent = moment;
                 let mut last_target = tgt;
                 let mut v = tgt;
                 while let Some(&u) = pred.get(&v) {
-                    let (pt, _) = edge_point(p, u, v, moment, oldest)?;
+                    let (pt, _) = match edge_point(p, u, v, moment, oldest) { Some(x) => x, None => return FpRes::Done(None) };
                     let first_run = price.is_none();
                     if first_run || pt.when < least_recent {
                         least_recent = pt.when;
@@ -1677,13 +1678,7 @@ pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, olde
                     let pp = pt.price.clone();
                     let pc = comm_referent_p(p, pp.comm);
                     if !first_run {
-                        let mut pr = price.take().unwrap();
-                        if pc != last_target {
-                            let _ = pr.mul(&pp.inverted());
-                        } else {
-                            let _ = pr.mul(&pp);
-                        }
-                        price = Some(pr);
+                        steps.push((pp.clone(), pc != last_target));
                     } else if pc != last_target {
                         price = Some(pp.inverted());
                     } else {
@@ -1692,12 +1687,32 @@ pub fn find_price(source: CommId, target: Option<CommId>, moment: DateTime, olde
                     last_target = if last_target == v { u } else { v };
                     v = u;
                 }
-                let mut pr = price?;
-                pr.comm = t;
-                Some(PricePoint { when: least_recent, price: pr })
+                match price {
+                    None => FpRes::Done(None),
+                    Some(pr) => FpRes::Path(pr, steps, least_recent, t),
+                }
             }
         }
-    })
+    });
+    match res {
+        FpRes::Done(x) => x,
+        FpRes::Path(mut pr, steps, least_recent, t) => {
+            for (pp, inv) in steps {
+                if inv {
+                    let _ = pr.mul(&pp.inverted());
+                } else {
+                    let _ = pr.mul(&pp);
+                }
+            }
+            pr.comm = t;
+            Some(PricePoint { when: least_recent, price: pr })
+        }
+    }
+}
+
+enum FpRes {
+    Done(Option<PricePoint>),
+    Path(Amount, Vec<(Amount, bool)>, DateTime, CommId),
 }
 
 fn comm_referent_p(p: &Pool, c: CommId) -> usize {

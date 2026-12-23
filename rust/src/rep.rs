@@ -312,6 +312,7 @@ struct AData {
     amount: Value,
     total: Value,
     visited: bool,
+    comms: Vec<CommId>,
     to_display: bool,
     displayed: bool,
 }
@@ -502,12 +503,18 @@ fn account_order(j: &Journal, d: &[AData], flat: bool, out: &mut Vec<usize>) -> 
 pub fn cmd_balance(j: &Journal, out: &mut String) -> R<()> {
     let cols = compute_cols()?;
     let flat = handled("flat");
-    let mut d: Vec<AData> = (0..j.accounts.len()).map(|_| AData { amount: Value::Void, total: Value::Void, visited: false, to_display: false, displayed: false }).collect();
-    let posts = limited_posts(j)?;
+    let mut d: Vec<AData> = (0..j.accounts.len()).map(|_| AData { amount: Value::Void, total: Value::Void, visited: false, comms: vec![], to_display: false, displayed: false }).collect();
+    let posts = if handled("budget") && !handled("unbudgeted") { vec![] } else { limited_posts(j)? };
     for p in posts {
         let v = post_value(j, p)?;
         let a = j.posts[p].account;
         d[a].visited = true;
+        if !j.posts[p].amount.is_null() {
+            let st = j.posts[p].amount.strip_annotations(&keep());
+            if st.has_commodity() && !d[a].comms.contains(&st.comm) {
+                d[a].comms.push(st.comm);
+            }
+        }
         val_add(&mut d[a].amount, &v)?;
     }
     total_of(j, &mut d, 0)?;
@@ -540,7 +547,7 @@ pub fn cmd_balance(j: &Journal, out: &mut String) -> R<()> {
     for id in shown {
         displayed += 1;
         let t = disp_total(&d[id].total, true)?;
-        let t = display_value(&t);
+        let t = scrub_acct(&display_value(&t), &d[id].comms)?;
         if let Some(p) = &prepend {
             lines.push_str(&just(p, cols.prepend as usize, false));
         }
@@ -564,7 +571,7 @@ pub fn cmd_balance(j: &Journal, out: &mut String) -> R<()> {
     out.push_str(&lines);
     if displayed > 1 && !handled("no_total") && !handled("percent") {
         let t = disp_total(&d[0].total, true)?;
-        let t = display_value(&t);
+        let t = scrub_acct(&display_value(&t), &[])?;
         match &custom {
             Some(f) => {
                 let env = AEnv { j, id: 0, d: &d };
@@ -587,6 +594,33 @@ pub fn cmd_balance(j: &Journal, out: &mut String) -> R<()> {
         }
     }
     Ok(())
+}
+
+fn scrub_acct(v: &Value, comms: &[CommId]) -> R<Value> {
+    if !handled("empty") || handled("exchange") || handled("market") {
+        return Ok(v.clone());
+    }
+    let mut bal = Balance::new();
+    match v {
+        Value::Balance(b) => bal = b.clone(),
+        Value::Amount(a) => {
+            if !a.is_null() {
+                bal.add_amount(a)?;
+            }
+        }
+        _ => {}
+    }
+    for &c in comms {
+        if !bal.amounts.iter().any(|a| a.comm == c) {
+            let mut z = Amount::from_i(0);
+            z.comm = c;
+            bal.amounts.push(z);
+        }
+    }
+    if !bal.is_empty() && matches!(v, Value::Balance(_) | Value::Amount(_) | Value::Void | Value::Int(_)) {
+        return Ok(Value::Balance(bal));
+    }
+    Ok(v.clone())
 }
 
 fn d_names(j: &Journal, d: &[AData], id: usize, flat: bool) -> (String, String) {
