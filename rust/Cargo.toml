@@ -1,0 +1,15 @@
+[package]
+name = "abacus"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "abacus"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "unwind"
