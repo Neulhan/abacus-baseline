@@ -154,6 +154,7 @@ fn run(args: Vec<String>, out: &mut String) -> Result<i32, Error> {
     match verb.as_str() {
         "accounts" => cmd_accounts(&j, out)?,
         "balance" | "bal" => rep::cmd_balance(&j, out)?,
+        "register" | "reg" | "r" => rep::cmd_register(&j, out)?,
         "commodities" => cmd_commodities(&j, out)?,
         "payees" => cmd_payees(&j, out)?,
         _ => {}

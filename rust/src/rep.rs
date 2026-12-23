@@ -626,3 +626,460 @@ fn scrub_acct(v: &Value, comms: &[CommId]) -> R<Value> {
 fn d_names(j: &Journal, d: &[AData], id: usize, flat: bool) -> (String, String) {
     (j.accounts[id].fullname.clone(), format!("{}{}", if flat { String::new() } else { depth_spacer(j, d, id) }, partial_name(j, d, id, flat)))
 }
+
+// ---------- register ----------
+
+#[derive(Clone)]
+struct RPost {
+    post: Option<usize>,
+    xkey: usize,
+    date: Date,
+    payee: String,
+    account: String,
+    acct_id: Option<usize>,
+    amount: Value,
+    total: Value,
+    virt: bool,
+    must_balance: bool,
+    payee_changed: bool,
+    depth: i64,
+    generated: bool,
+}
+
+struct RowEnv<'a> {
+    j: &'a Journal,
+    r: &'a RPost,
+}
+
+impl<'a> Env for RowEnv<'a> {
+    fn call(&self, name: &str, args: &[Value]) -> R<Option<Value>> {
+        let r = self.r;
+        let disp_acct = if r.virt {
+            if r.must_balance { format!("[{}]", r.account) } else { format!("({})", r.account) }
+        } else {
+            r.account.clone()
+        };
+        let v = match name {
+            "date" | "d" => Value::Date(r.date),
+            "payee" => Value::Str(r.payee.clone()),
+            "account" => Value::Str(r.account.clone()),
+            "display_account" => Value::Str(disp_acct),
+            "amount" | "display_amount" | "a" => r.amount.clone(),
+            "total" | "display_total" | "t" => r.total.clone(),
+            "depth" => Value::Int(r.depth),
+            "post" => Value::Bool(true),
+            "payee_changed" => Value::Bool(r.payee_changed),
+            "scrub" => display_value(args.get(0).unwrap_or(&Value::Void)),
+            "format_date" => Value::Str(match args.get(0) {
+                Some(v) => {
+                    let d = v.to_date()?;
+                    match args.get(1) {
+                        Some(f) => strftime(&f.to_string_val(), d, 0),
+                        None => format_date_for_report(d),
+                    }
+                }
+                None => String::new(),
+            }),
+            "quantity" => match args.get(0) {
+                Some(Value::Amount(a)) => Value::Amount(a.number()),
+                Some(v) => v.clone(),
+                None => Value::Void,
+            },
+            _ => {
+                if let Some(p) = r.post {
+                    return PostEnv { j: self.j, post: p }.call(name, args);
+                }
+                return global_call(name, args);
+            }
+        };
+        Ok(Some(v))
+    }
+}
+
+fn row_text(r: &RPost, c: &Cols, first_line: bool, prev_payee_cols: bool) -> String {
+    let _ = prev_payee_cols;
+    let a_latter = (3 + c.meta + c.date + c.payee + c.account + c.amount + c.prepend) as i32;
+    let t_latter = (4 + c.meta + c.date + c.payee + c.account + c.amount + c.total + c.prepend) as i32;
+    let acct = if r.virt {
+        if r.must_balance { format!("[{}]", r.account) } else { format!("({})", r.account) }
+    } else {
+        r.account.clone()
+    };
+    let mut s = String::new();
+    if first_line {
+        s.push_str(&just(&format_date_for_report(r.date), c.date as usize, false));
+        s.push(' ');
+        s.push_str(&just(&truncate(&r.payee, c.payee as usize, 0), c.payee as usize, false));
+    } else {
+        s.push_str(&just(" ", c.date as usize, false));
+        s.push(' ');
+        let p = if r.payee_changed { r.payee.clone() } else { " ".to_string() };
+        s.push_str(&just(&truncate(&p, c.payee as usize, 0), c.payee as usize, false));
+    }
+    s.push(' ');
+    let ab = if handled("abbrev_len") { optval("abbrev_len").trim().parse::<usize>().unwrap_or(2) } else { 2 };
+    s.push_str(&just(&truncate(&acct, c.account as usize, ab), c.account as usize, false));
+    s.push(' ');
+    let amt = display_value(&r.amount);
+    s.push_str(&print_val(&amt, c.amount as i32, a_latter));
+    s.push(' ');
+    let tot = display_value(&r.total);
+    s.push_str(&print_val(&tot, c.total as i32, t_latter));
+    s.push('\n');
+    s
+}
+
+pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
+    let c = compute_cols()?;
+    let mut matched = limited_posts(j)?;
+    let related_all = handled("related_all");
+    if handled("related") {
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let m: std::collections::HashSet<usize> = matched.iter().copied().collect();
+        let mut res = vec![];
+        for &p in &matched {
+            let x = j.posts[p].xact;
+            for &rp in &j.xacts[x].posts {
+                if !seen.contains(&rp) && (!m.contains(&rp) || related_all) {
+                    seen.insert(rp);
+                    res.push(rp);
+                }
+            }
+        }
+        matched = res;
+    }
+    let mk_row = |p: usize| -> R<RPost> {
+        let post = &j.posts[p];
+        Ok(RPost {
+            post: Some(p),
+            xkey: post.xact,
+            date: j.post_date(p),
+            payee: j.xacts[post.xact].payee.clone(),
+            account: j.accounts[post.account].fullname.clone(),
+            acct_id: Some(post.account),
+            amount: post_value(j, p)?,
+            total: Value::Void,
+            virt: post.has(POST_VIRTUAL),
+            must_balance: post.has(POST_MUST_BALANCE),
+            payee_changed: j.post_payee(p) != j.xacts[post.xact].payee,
+            depth: j.accounts[post.account].depth as i64,
+            generated: post.has(ITEM_GENERATED),
+        })
+    };
+    let mut rows: Vec<RPost> = vec![];
+    // interval
+    let mut interval: Option<Interval> = None;
+    if handled("period") {
+        let iv = Interval::parse(&optval("period"))?;
+        if iv.duration.is_some() {
+            interval = Some(iv);
+        }
+    }
+    let sort_expr = if handled("sort") { Some(Expr::parse(&optval("sort"))?) } else { None };
+    let mut sorted_posts = matched.clone();
+    if let Some(e) = &sort_expr {
+        let mut ks: Vec<(usize, Value)> = vec![];
+        for &p in &sorted_posts {
+            let r = mk_row(p)?;
+            ks.push((p, eval_expr(e, &RowEnv { j, r: &r })?));
+        }
+        let mut order: Vec<usize> = vec![];
+        for i in 0..ks.len() {
+            let mut pos = order.len();
+            while pos > 0 && sort_cmp_values(&ks[i].1, &ks[order[pos - 1]].1) == std::cmp::Ordering::Less {
+                pos -= 1;
+            }
+            order.insert(pos, i);
+        }
+        sorted_posts = order.into_iter().map(|i| ks[i].0).collect();
+    }
+    if let Some(mut iv) = interval {
+        let mut all = sorted_posts.clone();
+        all.sort_by_key(|&p| j.post_date(p));
+        if !all.is_empty() {
+            let first = j.post_date(all[0]);
+            let ok = match iv.begin()? {
+                Some(b) => iv.find_period(b, handled("align_intervals"), true)?,
+                None => false,
+            };
+            if !ok {
+                iv.find_period(first, handled("align_intervals"), true)?;
+            }
+            let mut vals: BTreeMap<String, (Value, bool, bool, Option<usize>, String)> = BTreeMap::new();
+            let mut comp: Vec<usize> = vec![];
+            let mut xk = 1_000_000usize;
+            let mut flush = |iv: &Interval, vals: &mut BTreeMap<String, (Value, bool, bool, Option<usize>, String)>, comp: &mut Vec<usize>, rows: &mut Vec<RPost>, xk: &mut usize| {
+                if comp.is_empty() {
+                    return;
+                }
+                let start = iv.start.unwrap_or(0);
+                let finish = iv.inclusive_end().unwrap_or(start);
+                let payee = format!("- {}", format_date_for_report(finish));
+                for (_, (v, virt, mb, aid, name)) in vals.iter() {
+                    rows.push(RPost {
+                        post: None,
+                        xkey: *xk,
+                        date: start,
+                        payee: payee.clone(),
+                        account: name.clone(),
+                        acct_id: *aid,
+                        amount: v.clone(),
+                        total: Value::Void,
+                        virt: *virt,
+                        must_balance: *mb,
+                        payee_changed: false,
+                        depth: aid.map_or(0, |a| j.accounts[a].depth as i64),
+                        generated: true,
+                    });
+                }
+                vals.clear();
+                comp.clear();
+                *xk += 1;
+            };
+            let mut saw = false;
+            let mut i = 0;
+            while i < all.len() {
+                let p = all[i];
+                let d = j.post_date(p);
+                if iv.start.map_or(true, |s| d >= s) && iv.finish.map_or(true, |f| d < f) {
+                    let post = &j.posts[p];
+                    let name = j.accounts[post.account].fullname.clone();
+                    let mut key = name.clone();
+                    if post.has(POST_VIRTUAL) {
+                        key.push('\u{1}');
+                    }
+                    let v = post_value(j, p)?;
+                    match vals.get_mut(&key) {
+                        Some(e) => val_add(&mut e.0, &v)?,
+                        None => {
+                            vals.insert(key, (v, post.has(POST_VIRTUAL), post.has(POST_MUST_BALANCE), Some(post.account), name));
+                        }
+                    }
+                    comp.push(p);
+                    saw = true;
+                    i += 1;
+                } else {
+                    if saw {
+                        flush(&iv, &mut vals, &mut comp, &mut rows, &mut xk);
+                        saw = false;
+                    }
+                    iv.incr()?;
+                }
+            }
+            if saw {
+                flush(&iv, &mut vals, &mut comp, &mut rows, &mut xk);
+            }
+        }
+    } else {
+        for &p in &sorted_posts {
+            rows.push(mk_row(p)?);
+        }
+    }
+    // collapse
+    if handled("collapse") || handled("depth") {
+        let depth_n: i64 = if handled("depth") { optval("depth").trim().parse().unwrap_or(0) } else { 0 };
+        let mut res: Vec<RPost> = vec![];
+        let mut i = 0;
+        while i < rows.len() {
+            let mut k = i;
+            while k < rows.len() && rows[k].xkey == rows[i].xkey {
+                k += 1;
+            }
+            let group = &rows[i..k];
+            let displayed = group.len();
+            if depth_n == 0 && displayed == 1 {
+                res.push(group[0].clone());
+            } else {
+                // totals per account (by creation order)
+                let mut totals: BTreeMap<usize, (Value, String, Option<usize>)> = BTreeMap::new();
+                for r in group {
+                    let key;
+                    let name;
+                    let aid;
+                    if depth_n == 0 {
+                        key = usize::MAX;
+                        name = "<Total>".to_string();
+                        aid = None;
+                    } else {
+                        let mut a = r.acct_id.unwrap_or(0);
+                        while j.accounts[a].depth as i64 > depth_n && j.accounts[a].parent.is_some() {
+                            a = j.accounts[a].parent.unwrap();
+                        }
+                        key = a;
+                        name = j.accounts[a].fullname.clone();
+                        aid = Some(a);
+                    }
+                    let e = totals.entry(key).or_insert((Value::Void, name, aid));
+                    val_add(&mut e.0, &r.amount)?;
+                }
+                let earliest = group.iter().map(|r| r.date).min().unwrap();
+                for (_, (v, name, aid)) in totals {
+                    res.push(RPost {
+                        post: None,
+                        xkey: group[0].xkey,
+                        date: earliest,
+                        payee: group[0].payee.clone(),
+                        account: name,
+                        acct_id: aid,
+                        amount: v,
+                        total: Value::Void,
+                        virt: false,
+                        must_balance: false,
+                        payee_changed: false,
+                        depth: aid.map_or(0, |a| j.accounts[a].depth as i64),
+                        generated: true,
+                    });
+                }
+            }
+            i = k;
+        }
+        rows = res;
+    }
+    // running totals
+    let mut running = Value::Void;
+    for r in rows.iter_mut() {
+        if !r.amount.is_null() {
+            val_add(&mut running, &r.amount)?;
+        }
+        r.total = if running.is_null() { Value::Int(0) } else { running.clone() };
+        let mut t = r.total.clone();
+        t.simplify();
+        r.total = t;
+        let mut a = r.amount.clone();
+        a.simplify();
+        r.amount = a;
+    }
+    // hide zero collapsed rows
+    // display / only filters
+    let mut shown: Vec<RPost> = vec![];
+    let disp = if handled("display") { Some(predicate(&optval("display"))?) } else { None };
+    let only = if handled("only") { Some(predicate(&optval("only"))?) } else { None };
+    for r in rows {
+        if let Some(e) = &only {
+            if !eval_expr(e, &RowEnv { j, r: &r })?.to_boolean()? {
+                continue;
+            }
+        }
+        if let Some(e) = &disp {
+            if !eval_expr(e, &RowEnv { j, r: &r })?.to_boolean()? {
+                continue;
+            }
+        }
+        shown.push(r);
+    }
+    // collapsed zero rows are not shown
+    shown.retain(|r| !(r.generated && r.post.is_none() && r.amount.is_realzero() && !handled("empty") && (handled("collapse") || handled("depth")) && false));
+    // head / tail
+    let head: i64 = if handled("head") { optval("head").trim().parse().unwrap_or(0) } else { 0 };
+    let tail: i64 = if handled("tail") { optval("tail").trim().parse().unwrap_or(0) } else { 0 };
+    if (head != 0 || tail != 0) && !shown.is_empty() {
+        let mut l = 0i64;
+        let mut x = shown[0].xkey;
+        for r in &shown {
+            if r.xkey != x {
+                l += 1;
+                x = r.xkey;
+            }
+        }
+        l += 1;
+        let mut x = shown[0].xkey;
+        let mut i = 0i64;
+        let mut keep_rows = vec![];
+        for r in shown.into_iter() {
+            if r.xkey != x {
+                x = r.xkey;
+                i += 1;
+            }
+            let mut print = false;
+            if head != 0 {
+                if head > 0 && i < head {
+                    print = true;
+                } else if head < 0 && i >= -head {
+                    print = true;
+                }
+            }
+            if !print && tail != 0 {
+                if tail > 0 && l - i <= tail {
+                    print = true;
+                } else if tail < 0 && l - i > -tail {
+                    print = true;
+                }
+            }
+            if print {
+                keep_rows.push(r);
+            }
+        }
+        shown = keep_rows;
+    }
+    // output
+    let invert = handled("invert");
+    let prepend = if handled("prepend_format") { Some(optval("prepend_format")) } else { None };
+    let mut last_x: Option<usize> = None;
+    for mut r in shown {
+        if invert {
+            r.amount = r.amount.negated()?;
+            r.total = r.total.negated()?;
+        }
+        if handled("amount_data") || handled("total_data") {
+            let v = if handled("amount_data") { &r.amount } else { &r.total };
+            let q = match display_value(v) {
+                Value::Amount(a) => Value::Amount(a.number()),
+                o => o,
+            };
+            out.push_str(&format!("{} {}\n", strftime("%Y-%m-%d", r.date, 0), q.print_plain()));
+            continue;
+        }
+        let first = last_x != Some(r.xkey);
+        last_x = Some(r.xkey);
+        if let Some(p) = &prepend {
+            out.push_str(&just(p, c.prepend as usize, false));
+        }
+        if handled("format") {
+            let f = optval("format");
+            let env = RowEnv { j, r: &r };
+            let sec_all = &f;
+            let (a, b) = split_sections(sec_all);
+            let use_f = if first { a } else { b.unwrap_or(a) };
+            let letter = |ch: char| -> R<Option<Value>> {
+                Ok(match ch {
+                    'd' => Some(Value::Str(format_date_for_report(r.date))),
+                    'P' => Some(Value::Str(r.payee.clone())),
+                    'a' => Some(Value::Str(r.account.clone())),
+                    't' => Some(r.amount.clone()),
+                    'T' => Some(r.total.clone()),
+                    _ => None,
+                })
+            };
+            add_error_context("While handling posting from streamed input:");
+            let s = crate::fmt::expand(use_f, &env, &letter);
+            let s = match s {
+                Ok(s) => s,
+                Err(e) => {
+                    // context order: calc format, evaluating, then handling
+                    return Err(e);
+                }
+            };
+            let _ = error_context();
+            out.push_str(&s);
+        } else {
+            out.push_str(&row_text(&r, &c, first, false));
+        }
+    }
+    Ok(())
+}
+
+fn split_sections(f: &str) -> (&str, Option<&str>) {
+    let b = f.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'%' && b[i + 1] == b'/' {
+            return (&f[..i], Some(&f[i + 2..]));
+        }
+        if b[i] == b'%' && b[i + 1] == b'%' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    (f, None)
+}
