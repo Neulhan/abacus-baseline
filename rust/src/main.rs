@@ -1,5 +1,7 @@
 mod amount;
 mod expr;
+mod fmt;
+mod rep;
 mod journal;
 mod period;
 mod rational;
@@ -151,6 +153,7 @@ fn run(args: Vec<String>, out: &mut String) -> Result<i32, Error> {
     query_to_options(&qa)?;
     match verb.as_str() {
         "accounts" => cmd_accounts(&j, out)?,
+        "balance" | "bal" => rep::cmd_balance(&j, out)?,
         "commodities" => cmd_commodities(&j, out)?,
         "payees" => cmd_payees(&j, out)?,
         _ => {}
