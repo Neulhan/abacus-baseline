@@ -2644,11 +2644,13 @@ pub fn parse_price_directive(line: &str, do_not_add: bool, no_date: bool) -> R<O
         symbol_and_price = time_field;
         datetime = current_time();
     }
+    let mut after_symbol = symbol_and_price;
     if symbol.is_empty() {
         let mut cur = Cursor::new(symbol_and_price);
         symbol = parse_symbol(&mut cur)?;
+        after_symbol = cur.rest();
     }
-    let price_ptr = skip_ws_str(symbol_and_price);
+    let price_ptr = skip_ws_str(after_symbol);
     let mut cur = Cursor::new(price_ptr);
     let price = match Amount::parse(&mut cur, PARSE_NO_MIGRATE)? {
         Some(a) => a,

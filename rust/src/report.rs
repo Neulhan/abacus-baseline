@@ -396,6 +396,24 @@ fn build_pred(terms: &[String]) -> R<Option<String>> {
             pat = r.to_string();
         }
         let _ = &mut field;
+        if !is_expr {
+            // backslash drops itself and keeps the next character
+            let mut u = String::new();
+            let mut it = pat.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    if let Some(n) = it.next() {
+                        u.push(n);
+                    }
+                } else {
+                    u.push(c);
+                }
+            }
+            pat = u;
+            if let Err(m) = crate::regex::Regex::new(&pat, true) {
+                return err(if m.contains("Unmatched (") { "Missing ')'".to_string() } else { m });
+            }
+        }
         let mut e = if is_expr {
             format!("({})", pat)
         } else {

@@ -1278,37 +1278,37 @@ fn calc_inner(node: &NodeP, env: &dyn Env, st: &mut EvalState, depth: usize) -> 
             v.negated()
         }
         Kind::Add => {
-            let mut a = l(st)?;
             let b = rr(st)?;
+            let mut a = l(st)?;
             a.add(&b)?;
             Ok(a)
         }
         Kind::Sub => {
-            let mut a = l(st)?;
             let b = rr(st)?;
+            let mut a = l(st)?;
             a.sub(&b)?;
             Ok(a)
         }
         Kind::Mul => {
-            let mut a = l(st)?;
             let b = rr(st)?;
+            let mut a = l(st)?;
             a.mul(&b)?;
             Ok(a)
         }
         Kind::Div => {
-            let mut a = l(st)?;
             let b = rr(st)?;
+            let mut a = l(st)?;
             a.div(&b)?;
             Ok(a)
         }
         Kind::Eq => {
-            let a = l(st)?;
             let b = rr(st)?;
+            let a = l(st)?;
             Ok(Value::Bool(a.is_equal_to(&b)?))
         }
         Kind::Lt | Kind::Lte | Kind::Gt | Kind::Gte => {
-            let a = l(st)?;
             let b = rr(st)?;
+            let a = l(st)?;
             use std::cmp::Ordering::*;
             let o = a.compare(&b)?;
             // Equality with void handled by compare
