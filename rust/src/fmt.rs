@@ -115,12 +115,18 @@ pub fn expand(f: &str, env: &dyn Env, letter: &dyn Fn(char) -> R<Option<Value>>)
             }
             let text: String = cs[i + 1..j.min(cs.len())].iter().collect();
             i = j + 1;
-            add_error_context("While calculating format expression:");
-            add_error_context(&format!("  {}", text));
-            let e = Expr::parse(&text)?;
-            let r = eval_expr(&e, env)?;
-            // success: drop the context lines we added
-            let _ = error_context();
+            let r = match Expr::parse(&text).and_then(|e| eval_expr(&e, env)) {
+                Ok(r) => r,
+                Err(e) => {
+                    let cur = error_context();
+                    add_error_context("While calculating format expression:");
+                    add_error_context(&format!("  {}", text));
+                    if !cur.is_empty() {
+                        add_error_context(&cur);
+                    }
+                    return Err(e);
+                }
+            };
             v = r;
         } else {
             let l = cs[i];

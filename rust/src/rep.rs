@@ -443,6 +443,81 @@ fn depth_spacer(j: &Journal, d: &[AData], id: usize) -> String {
     "  ".repeat(depth)
 }
 
+pub fn sort_value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (Value::Void, Value::Void) => Equal,
+        (Value::Void, _) => Less,
+        (_, Value::Void) => Greater,
+        (Value::Amount(x), Value::Amount(y)) => {
+            if x.comm == y.comm || !x.has_commodity() || !y.has_commodity() {
+                x.cmp_val(y)
+            } else {
+                compare_by_commodity(x, y)
+            }
+        }
+        (Value::Int(x), Value::Amount(y)) => Amount::from_i(*x).cmp_val(y),
+        (Value::Amount(x), Value::Int(y)) => x.cmp_val(&Amount::from_i(*y)),
+        (Value::Balance(_), _) | (_, Value::Balance(_)) => {
+            match (a.to_amount().ok(), b.to_amount().ok()) {
+                (Some(x), Some(y)) => sort_value_cmp(&Value::Amount(x), &Value::Amount(y)),
+                _ => Equal,
+            }
+        }
+        _ => sort_cmp_values(a, b),
+    }
+}
+
+pub fn eval_sort_keys(e: &Expr, env: &dyn Env) -> R<Vec<(Value, bool)>> {
+    fn walk(n: &NodeP, env: &dyn Env, out: &mut Vec<(Value, bool)>) -> R<()> {
+        if n.kind == Kind::Cons {
+            let mut cur = Some(n.clone());
+            while let Some(c) = cur {
+                if c.kind == Kind::Cons {
+                    walk(c.left.as_ref().unwrap(), env, out)?;
+                    cur = c.right.clone();
+                } else {
+                    walk(&c, env, out)?;
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let (node, inv) = if n.kind == Kind::Neg { (n.left.as_ref().unwrap().clone(), true) } else { (n.clone(), false) };
+        out.push((eval(&node, env)?, inv));
+        Ok(())
+    }
+    let mut out = vec![];
+    if let Some(r) = &e.root {
+        walk(r, env, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub fn sort_keys_less(a: &[(Value, bool)], b: &[(Value, bool)]) -> bool {
+    use std::cmp::Ordering::*;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let o = sort_value_cmp(&x.0, &y.0);
+        if o == Equal {
+            continue;
+        }
+        return if x.1 { o == Greater } else { o == Less };
+    }
+    false
+}
+
+pub fn stable_sort_by_keys<T: Clone>(items: &[T], keys: &[Vec<(Value, bool)>]) -> Vec<T> {
+    let mut order: Vec<usize> = vec![];
+    for i in 0..items.len() {
+        let mut pos = order.len();
+        while pos > 0 && sort_keys_less(&keys[i], &keys[order[pos - 1]]) {
+            pos -= 1;
+        }
+        order.insert(pos, i);
+    }
+    order.into_iter().map(|i| items[i].clone()).collect()
+}
+
 fn sort_cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
     match a.compare(b) {
         Ok(o) => o,
@@ -453,21 +528,21 @@ fn sort_cmp_values(a: &Value, b: &Value) -> std::cmp::Ordering {
 fn account_order(j: &Journal, d: &[AData], flat: bool, out: &mut Vec<usize>) -> R<()> {
     let sort = if handled("sort") { Some(Expr::parse(&optval("sort"))?) } else { None };
     fn keyed(j: &Journal, d: &[AData], ids: &mut Vec<usize>, e: &Expr) -> R<()> {
-        let mut ks: Vec<(usize, Value)> = vec![];
-        for &i in ids.iter() {
-            ks.push((i, eval_expr(e, &AEnv { j, id: i, d })?));
-        }
-        let mut idx: Vec<usize> = (0..ks.len()).collect();
-        // stable insertion sort using comparator
-        let mut sorted: Vec<usize> = vec![];
-        for i in idx.drain(..) {
-            let mut pos = sorted.len();
-            while pos > 0 && sort_cmp_values(&ks[i].1, &ks[sorted[pos - 1]].1) == std::cmp::Ordering::Less {
-                pos -= 1;
+        struct Redir<'a>(AEnv<'a>);
+        impl<'a> Env for Redir<'a> {
+            fn call(&self, name: &str, args: &[Value]) -> R<Option<Value>> {
+                if name == "amount" { self.0.call("total", args) } else { self.0.call(name, args) }
             }
-            sorted.insert(pos, i);
         }
-        *ids = sorted.into_iter().map(|i| ks[i].0).collect();
+        let mut ks: Vec<Vec<(Value, bool)>> = vec![];
+        for &i in ids.iter() {
+            let redirect = d[i].amount.is_null() && !j.accounts[i].children.is_empty();
+            let env = AEnv { j, id: i, d };
+            let keys = if redirect { eval_sort_keys(e, &Redir(env))? } else { eval_sort_keys(e, &env)? };
+            ks.push(keys);
+        }
+        let items: Vec<usize> = ids.clone();
+        *ids = stable_sort_by_keys(&items, &ks);
         Ok(())
     }
     fn walk(j: &Journal, d: &[AData], id: usize, sort: &Option<Expr>, flat: bool, out: &mut Vec<usize>) -> R<()> {
@@ -720,6 +795,22 @@ fn row_text(r: &RPost, c: &Cols, first_line: bool, prev_payee_cols: bool) -> Str
     let ab = if handled("abbrev_len") { optval("abbrev_len").trim().parse::<usize>().unwrap_or(2) } else { 2 };
     s.push_str(&just(&truncate(&acct, c.account as usize, ab), c.account as usize, false));
     s.push(' ');
+    if handled("dc") {
+        let (d, cr) = match &r.amount {
+            Value::Amount(a) if a.sign() > 0 => (Value::Amount(a.clone()), Value::Int(0)),
+            Value::Amount(a) if a.sign() < 0 => (Value::Int(0), Value::Amount(a.abs())),
+            _ => (Value::Int(0), Value::Int(0)),
+        };
+        let lc = (4 + c.meta + c.date + c.payee + c.account + c.amount + c.amount + c.prepend) as i32;
+        let lt = (5 + c.meta + c.date + c.payee + c.account + c.amount + c.amount + c.total + c.prepend) as i32;
+        s.push_str(&print_val(&display_value(&d), c.amount as i32, a_latter));
+        s.push(' ');
+        s.push_str(&print_val(&display_value(&cr), c.amount as i32, lc));
+        s.push(' ');
+        s.push_str(&print_val(&display_value(&r.total), c.total as i32, lt));
+        s.push('\n');
+        return s;
+    }
     let amt = display_value(&r.amount);
     s.push_str(&print_val(&amt, c.amount as i32, a_latter));
     s.push(' ');
@@ -778,20 +869,12 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
     let sort_expr = if handled("sort") { Some(Expr::parse(&optval("sort"))?) } else { None };
     let mut sorted_posts = matched.clone();
     if let Some(e) = &sort_expr {
-        let mut ks: Vec<(usize, Value)> = vec![];
+        let mut ks: Vec<Vec<(Value, bool)>> = vec![];
         for &p in &sorted_posts {
             let r = mk_row(p)?;
-            ks.push((p, eval_expr(e, &RowEnv { j, r: &r })?));
+            ks.push(eval_sort_keys(e, &RowEnv { j, r: &r })?);
         }
-        let mut order: Vec<usize> = vec![];
-        for i in 0..ks.len() {
-            let mut pos = order.len();
-            while pos > 0 && sort_cmp_values(&ks[i].1, &ks[order[pos - 1]].1) == std::cmp::Ordering::Less {
-                pos -= 1;
-            }
-            order.insert(pos, i);
-        }
-        sorted_posts = order.into_iter().map(|i| ks[i].0).collect();
+        sorted_posts = stable_sort_by_keys(&sorted_posts, &ks);
     }
     if let Some(mut iv) = interval {
         let mut all = sorted_posts.clone();
