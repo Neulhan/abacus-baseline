@@ -217,7 +217,7 @@ pub struct Journal {
 #[derive(Clone, Debug)]
 pub struct AutoXact {
     pub pred: String,
-    pub posts: Vec<usize>,
+    pub posts: Vec<Post>,
 }
 #[derive(Clone, Debug)]
 pub struct PeriodXact {
@@ -1863,12 +1863,90 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn automated_xact_directive(&mut self, _line: &str) -> R<()> {
-        // Automated transactions: consume the indented posting lines; not applied.
+    fn automated_xact_directive(&mut self, line: &str) -> R<()> {
+        let q = skip_ws_str(&line[1..]);
+        if q.starts_with('=') {
+            let r = q.trim_start_matches('=');
+            let r = skip_ws_str(r);
+            if r.is_empty() || r.starts_with(';') {
+                return err("Lines beginning with '=' are automated transactions, not dividers; for a comment or divider line, use ';' instead");
+            }
+        }
+        let words: Vec<String> = q.split_whitespace().map(|w| w.to_string()).collect();
+        let pred = if words.first().map(|w| w.to_lowercase()) == Some("expr".to_string()) {
+            let r = skip_ws_str(&q[4..]);
+            format!("({})", r)
+        } else {
+            match crate::report::build_pred(&words)? {
+                Some(p) => p,
+                None => return err("Expected predicate after '='"),
+            }
+        };
+        // dummy transaction for parse_post context
+        let xid = self.j.xacts.len();
+        self.j.xacts.push(Xact { date: 0, aux_date: None, state: State::Uncleared, code: None, payee: String::new(), note: None, meta: Meta::default(), posts: vec![], pos: None });
+        let mut posts: Vec<Post> = vec![];
+        let mut res: R<()> = Ok(());
         while self.f.peek_ws() {
             self.f.read_line();
-            if skip_ws_str(&self.f.linebuf.clone()).is_empty() {
+            let l = self.f.linebuf.clone();
+            let p = skip_ws_str(&l);
+            if p.is_empty() {
                 break;
+            }
+            if p.starts_with(';') {
+                continue;
+            }
+            match self.parse_post(p, xid) {
+                Ok(np) => posts.push(np),
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.j.xacts.truncate(xid);
+        res?;
+        self.j.auto_xacts.push(AutoXact { pred, posts });
+        Ok(())
+    }
+
+    fn extend_xact(&mut self, xid: usize) -> R<()> {
+        for ai in 0..self.j.auto_xacts.len() {
+            let initial: Vec<usize> = self.j.xacts[xid].posts.clone();
+            let pred = Expr::parse(&self.j.auto_xacts[ai].pred)?;
+            for ip in initial {
+                if self.j.posts[ip].has(ITEM_GENERATED) && !self.j.posts[ip].has(POST_CALCULATED) && !self.j.auto_xacts[ai].posts.is_empty() {
+                    continue;
+                }
+                let m = crate::report::post_passes(self.j, &pred, ip)?;
+                if !m {
+                    continue;
+                }
+                for tp in self.j.auto_xacts[ai].posts.clone() {
+                    let mut amt = tp.amount.clone();
+                    if amt.is_null() {
+                        return err("Automated transaction's posting has no amount");
+                    }
+                    if !amt.has_commodity() {
+                        let mut a = self.j.posts[ip].amount.clone();
+                        a.mul(&amt)?;
+                        amt = a;
+                    }
+                    let mut np = Post::new(tp.account, amt);
+                    np.flags = (tp.flags & (POST_VIRTUAL | POST_MUST_BALANCE)) | ITEM_GENERATED;
+                    np.state = tp.state;
+                    np.note = tp.note.clone();
+                    np.meta = tp.meta.clone();
+                    np.date = tp.date.or(self.j.posts[ip].date);
+                    np.aux_date = tp.aux_date.or(self.j.posts[ip].aux_date);
+                    np.cost = tp.cost.clone();
+                    np.xact = xid;
+                    let id = self.j.posts.len();
+                    self.j.posts.push(np);
+                    self.j.xacts[xid].posts.push(id);
+                    self.j.accounts[tp.account].posts.push(id);
+                }
             }
         }
         Ok(())
@@ -1913,7 +1991,7 @@ impl<'a> Parser<'a> {
                 match ok {
                     Ok(true) => {
                         self.st.count += 1;
-                        Ok(())
+                        self.extend_xact(xid)
                     }
                     Ok(false) => {
                         self.j.xacts.truncate(xid);

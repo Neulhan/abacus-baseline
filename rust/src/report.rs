@@ -329,7 +329,7 @@ pub fn parse_query(args: &[String]) -> R<Query> {
     Ok(q)
 }
 
-fn build_pred(terms: &[String]) -> R<Option<String>> {
+pub fn build_pred(terms: &[String]) -> R<Option<String>> {
     // tokens: and/or/not, field keywords, patterns
     #[derive(PartialEq, Clone, Copy)]
     enum Field {
