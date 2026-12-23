@@ -1035,6 +1035,120 @@ pub fn cmd_register(j: &Journal, out: &mut String) -> R<()> {
         a.simplify();
         r.amount = a;
     }
+    // market revaluation (-V / -X / --market)
+    if handled("market") || handled("exchange") {
+        let target = exchange_target();
+        let mut out_rows: Vec<RPost> = vec![];
+        let mut last: Option<usize> = None; // index into `rows`
+        let mut last_total = Value::Void;
+        let mut xk = 2_000_000usize;
+        let raw: Vec<RPost> = rows.clone();
+        let revalue = |idx: usize, date: Date, last_total: &Value, out_rows: &mut Vec<RPost>, xk: &mut usize, repriced: &mut Value| -> R<()> {
+            let rp = market_value(&raw[idx].total, date as i64 * 86400, target)?;
+            *repriced = rp.clone();
+            if !last_total.is_null() {
+                let mut diff = rp.clone();
+                diff.sub(last_total)?;
+                if !diff.is_zero() {
+                    let mut d = diff;
+                    d.simplify();
+                    out_rows.push(RPost {
+                        post: None,
+                        xkey: *xk,
+                        date,
+                        payee: "Commodities revalued".to_string(),
+                        account: "<Revalued>".to_string(),
+                        acct_id: None,
+                        amount: d,
+                        total: rp,
+                        virt: false,
+                        must_balance: false,
+                        payee_changed: false,
+                        depth: 0,
+                        generated: true,
+                    });
+                    *xk += 1;
+                }
+            }
+            Ok(())
+        };
+        let price_dates = |lt: &Value, oldest: Date, current: Date| -> Vec<Date> {
+            let mut comms: Vec<usize> = vec![];
+            match lt {
+                Value::Amount(a) => comms.push(comm_referent(a.comm)),
+                Value::Balance(b) => {
+                    for a in &b.amounts {
+                        comms.push(comm_referent(a.comm));
+                    }
+                }
+                _ => {}
+            }
+            let mut ds: Vec<Date> = with_pool(|p| {
+                let mut v = vec![];
+                for (&(a, b), m) in p.history.iter() {
+                    if comms.contains(&a) || comms.contains(&b) {
+                        for (&when, _) in m.iter() {
+                            if when >= oldest as i64 * 86400 && when <= current as i64 * 86400 {
+                                v.push(when.div_euclid(86400) as Date);
+                            }
+                        }
+                    }
+                }
+                v
+            });
+            ds.sort();
+            ds.dedup();
+            ds
+        };
+        for i in 0..raw.len() {
+            if let Some(l) = last {
+                if raw[l].xkey != raw[i].xkey {
+                    let lt = last_total.clone();
+                    let mut lt_cur = lt.clone();
+                    let mut lt2 = lt_cur.clone();
+                    lt2.simplify();
+                    if matches!(lt2, Value::Int(_) | Value::Void) {
+                        lt2 = raw[l].total.clone();
+                    }
+                    for d in price_dates(&lt2, raw[l].date, raw[i].date) {
+                        let mut rep = Value::Void;
+                        revalue(l, d, &lt_cur, &mut out_rows, &mut xk, &mut rep)?;
+                        lt_cur = rep;
+                    }
+                    last_total = lt_cur;
+                    if raw[l].date == raw[i].date {
+                        let mut rep = Value::Void;
+                        revalue(l, raw[i].date, &last_total, &mut out_rows, &mut xk, &mut rep)?;
+                    }
+                }
+            }
+            let mut r = raw[i].clone();
+            let mut a = market_value(&r.amount, r.date as i64 * 86400, target)?;
+            a.simplify();
+            r.amount = a;
+            let mut t = market_value(&raw[i].total, r.date as i64 * 86400, target)?;
+            t.simplify();
+            last_total = t.clone();
+            r.total = t;
+            out_rows.push(r);
+            last = Some(i);
+        }
+        if let Some(l) = last {
+            let td = today();
+            if raw[l].date <= td {
+                let mut lt_cur = last_total.clone();
+                for d in price_dates(&lt_cur.clone(), raw[l].date, td) {
+                    let mut rep = Value::Void;
+                    revalue(l, d, &lt_cur, &mut out_rows, &mut xk, &mut rep)?;
+                    lt_cur = rep;
+                }
+                last_total = lt_cur;
+                let mut rep = Value::Void;
+                revalue(l, td, &last_total, &mut out_rows, &mut xk, &mut rep)?;
+            }
+        }
+        rows = out_rows;
+    }
     // hide zero collapsed rows
     // display / only filters
     let mut shown: Vec<RPost> = vec![];
