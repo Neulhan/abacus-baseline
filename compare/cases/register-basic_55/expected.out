@@ -1,0 +1,16 @@
+24-Jan-05 Grocery Store         Expense:Food:Groceries       $42.15       $42.15
+                                Assets:Bank:Checking        $-42.15            0
+24-Jan-07 Landlord ; monthly    Expenses:Housing:Rent      $1200.00     $1200.00
+                                Assets:Bank:Checking      $-1200.00            0
+24-Jan-15 Coffee Shop           Expenses:Food:Dining          $4.75        $4.75
+                                Liabilities:Visa             $-4.75            0
+24-Feb-01 Employer              Assets:Bank:Checking       $3000.00     $3000.00
+                                Income:Salary             $-3000.00            0
+24-Feb-03 Electric Co           Expens:Utilities:Power       $88.20       $88.20
+                                Assets:Bank:Checking        $-88.20            0
+24-Feb-14 Restaurant            Expenses:Food:Dining         $65.00       $65.00
+                                Liabilities:Visa            $-65.00            0
+24-Mar-02 Grocery Store         Expense:Food:Groceries       $51.30       $51.30
+                                Assets:Bank:Checking        $-51.30            0
+24-Mar-09 Gym                   Expenses:Health              $30.00       $30.00
+                                Assets:Cash                 $-30.00            0

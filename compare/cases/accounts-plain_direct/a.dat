@@ -1,0 +1,27 @@
+account Assets:Bank
+account Expenses:Food
+    note Food and drink
+alias chk=Assets:Bank:Checking
+commodity $
+    format $1,000.00
+    note US dollar
+payee Grocery Store
+payee Coffee Shop
+define pct=0.2
+Y2024
+
+01/04 * Opening
+    Assets:Bank:Checking        $1,500.00
+    Equity:Opening Balances
+
+01/09 Grocery Store
+    Expenses:Food                $23.10
+    chk
+
+2/10 * Transfer
+    Assets:Savings              $500.00
+    Assets:Bank:Checking
+
+3/01 Coffee Shop  ; tag: morning
+    Expenses:Food                 $3.50
+    Assets:Cash

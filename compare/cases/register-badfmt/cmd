@@ -1,0 +1,1 @@
+"$ABACUS" -f - reg --format "%(nosuchfn)\n" < a.dat

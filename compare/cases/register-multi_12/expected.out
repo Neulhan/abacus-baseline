@@ -1,0 +1,27 @@
+24-Jan-01 - 24-Jan-31  Assets:Bank:Checking        $-2075.00    $-2075.00
+                       Assets:Brokerage              10 AAPL    $-2075.00
+                                                                  10 AAPL
+                       Expenses:Travel            EUR 250.00    $-2075.00
+                                                                  10 AAPL
+                                                               EUR 250.00
+24-Feb-01 - 24-Feb-29  Assets:Bank:Checking          $752.00    $-1323.00
+                                                                  10 AAPL
+                                                               EUR 250.00
+                       Assets:Brokerage              -5 AAPL    $-1323.00
+                                                                   5 AAPL
+                                                               EUR 250.00
+                       Assets:Cash                EUR 100.00    $-1323.00
+                                                                   5 AAPL
+                                                               EUR 350.00
+24-Mar-01 - 24-Mar-31  Assets:Bank:Checking         $2500.00     $1177.00
+                                                                   5 AAPL
+                                                               EUR 350.00
+                       Assets:Cash                EUR -48.50     $1177.00
+                                                                   5 AAPL
+                                                               EUR 301.50
+                       Expenses:Food:Dining        EUR 48.50     $1177.00
+                                                                   5 AAPL
+                                                               EUR 350.00
+                       Income:Salary               $-2500.00    $-1323.00
+                                                                   5 AAPL
+                                                               EUR 350.00

@@ -1,0 +1,5 @@
+While parsing file "", line 6:
+While parsing posting:
+  Assets:Cash        $5.00 = $99.00
+                             ^^^^^^
+Error: Balance assertion off by $84.00 (expected to see $15.00)

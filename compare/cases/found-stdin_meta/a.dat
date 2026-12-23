@@ -1,0 +1,21 @@
+2024-01-02 * Client A ; :billable:
+    Income:Consulting           $-800.00 ; project: alpha
+    Assets:Bank:Checking         $800.00
+
+2024-01-20 * Client B
+    ; Invoice: 1001
+    Income:Consulting           $-450.00
+    Assets:Bank:Checking         $450.00
+
+2024-02-05 * Hardware
+    Expenses:Equipment          $320.00 ; :tax:
+    Assets:Bank:Checking
+
+2024-02-09 * Software
+    Expenses:Equipment           $99.00 ; project: beta
+    Liabilities:Visa
+
+2024-03-11 Client A
+    ; :billable:
+    Income:Consulting           $-600.00
+    Assets:Bank:Checking

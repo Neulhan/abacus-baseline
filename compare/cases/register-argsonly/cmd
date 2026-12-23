@@ -1,0 +1,1 @@
+"$ABACUS" --args-only --columns=80 -f a.dat reg Rent

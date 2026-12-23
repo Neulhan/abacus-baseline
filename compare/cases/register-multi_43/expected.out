@@ -1,0 +1,32 @@
+24-Jan-03 Buy stock             Assets:Brokerage            10 AAPL      10 AAPL
+                                Assets:Bank               $-1800.00    $-1800.00
+                                                                         10 AAPL
+24-Jan-10 Travel to Paris       Assets:Bank                $-275.00    $-2075.00
+                                                                         10 AAPL
+                                Expenses:Travel          EUR 250.00    $-2075.00
+                                                                         10 AAPL
+                                                                      EUR 250.00
+24-Feb-12 Exchange              Assets:Bank                $-108.00    $-2183.00
+                                                                         10 AAPL
+                                                                      EUR 250.00
+                                Assets:Cash              EUR 100.00    $-2183.00
+                                                                         10 AAPL
+                                                                      EUR 350.00
+24-Feb-20 Sell stock            Assets:Brokerage            -5 AAPL    $-2183.00
+                                                                          5 AAPL
+                                                                      EUR 350.00
+                                Assets:Bank                 $860.00    $-1323.00
+                                                                          5 AAPL
+                                                                      EUR 350.00
+24-Mar-05 Dinner in Rome        Assets:Cash              EUR -48.50    $-1323.00
+                                                                          5 AAPL
+                                                                      EUR 301.50
+                                Expenses:Food             EUR 48.50    $-1323.00
+                                                                          5 AAPL
+                                                                      EUR 350.00
+24-Mar-15 Salary                Assets:Bank                $2500.00     $1177.00
+                                                                          5 AAPL
+                                                                      EUR 350.00
+                                Income:Salary             $-2500.00    $-1323.00
+                                                                          5 AAPL
+                                                                      EUR 350.00

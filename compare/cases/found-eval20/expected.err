@@ -1,0 +1,4 @@
+While evaluating value expression:
+  (abc + def)
+         ^^^
+Error: Unknown identifier 'def'

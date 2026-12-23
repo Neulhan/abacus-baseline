@@ -1,0 +1,17 @@
+24-Jan-03 Buy stock             Assets:Brokerage        EUR 1636.36  EUR 1636.36
+                                Assets:Bank:Checking   EUR -1636.36            0
+24-Jan-10 Travel to Paris       Expenses:Travel          EUR 250.00   EUR 250.00
+                                Assets:Bank:Checking    EUR -250.00            0
+24-Feb-01 Commodities revalued  <Revalued>                EUR -4.63    EUR -4.63
+24-Feb-12 Exchange              Assets:Cash              EUR 100.00    EUR 95.37
+                                Assets:Bank:Checking    EUR -100.00    EUR -4.63
+24-Feb-20 Sell stock            <Adjustment>             EUR -74.08   EUR -78.71
+                                Assets:Bank:Checking     EUR 796.30   EUR 717.59
+                                <Adjustment>               EUR 0.01   EUR 717.60
+                                Assets:Brokerage        EUR -796.30   EUR -78.70
+24-Mar-01 Commodities revalued  <Revalued>                EUR 13.08   EUR -65.62
+24-Mar-05 Dinner in Rome        Expenses:Food:Dining      EUR 48.50   EUR -17.12
+                                Assets:Cash              EUR -48.50   EUR -65.62
+24-Mar-15 Salary                Assets:Bank:Checking    EUR 2232.14  EUR 2166.52
+                                <Adjustment>              EUR -0.01  EUR 2166.51
+                                Income:Salary          EUR -2232.14   EUR -65.62

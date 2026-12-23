@@ -1,0 +1,31 @@
+2024-01-05 * Grocery Store
+    Expenses:Food:Groceries      $42.15
+    Assets:Bank:Checking
+
+2024-01-07 (101) Landlord ; monthly
+    Expenses:Housing:Rent       $1200.00
+    Assets:Bank:Checking
+
+2024-01-15 ! Coffee Shop
+    Expenses:Food:Dining          $4.75
+    Liabilities:Visa
+
+2024-02-01 * Employer
+    Assets:Bank:Checking        $3000.00
+    Income:Salary
+
+2024-02-03 Electric Co
+    Expenses:Utilities:Power     $88.20
+    Assets:Bank:Checking
+
+2024-02-14 * Restaurant
+    Expenses:Food:Dining         $65.00
+    Liabilities:Visa
+
+2024-03-02 * Grocery Store
+    Expenses:Food:Groceries      $51.30
+    Assets:Bank:Checking
+
+2024-03-09 Gym
+    Expenses:Health              $30.00
+    Assets:Cash

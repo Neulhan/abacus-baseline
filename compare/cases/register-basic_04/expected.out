@@ -1,0 +1,16 @@
+24-Jan-05 Grocery Store  Ex:Fo:Groceries    $42.15    $42.15
+                         As:Ban:Checking   $-42.15         0
+24-Jan-07 Landlord ; m.. Ex:Housing:Rent  $1200.00  $1200.00
+                         As:Ban:Checking $-1200.00         0
+24-Jan-15 Coffee Shop    Exp:Food:Dining     $4.75     $4.75
+                         Liabilitie:Visa    $-4.75         0
+24-Feb-01 Employer       As:Ban:Checking  $3000.00  $3000.00
+                         Income:Salary   $-3000.00         0
+24-Feb-03 Electric Co    Ex:Utilit:Power    $88.20    $88.20
+                         As:Ban:Checking   $-88.20         0
+24-Feb-14 Restaurant     Exp:Food:Dining    $65.00    $65.00
+                         Liabilitie:Visa   $-65.00         0
+24-Mar-02 Grocery Store  Ex:Fo:Groceries    $51.30    $51.30
+                         As:Ban:Checking   $-51.30         0
+24-Mar-09 Gym            Expenses:Health    $30.00    $30.00
+                         Assets:Cash       $-30.00         0

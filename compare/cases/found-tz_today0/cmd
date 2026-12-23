@@ -1,0 +1,1 @@
+TZ=UTC "$ABACUS" --now "2024-03-15 23:30:00" eval "today"

@@ -1,0 +1,1 @@
+"$ABACUS" -f - bal -X EUR < a.dat

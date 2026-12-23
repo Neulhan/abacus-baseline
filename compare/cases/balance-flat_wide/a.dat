@@ -1,0 +1,7 @@
+2024-01-05 * A very long payee description that goes on and on and on for quite a while
+    Expenses:Some:Very:Deeply:Nested:Account:Category:Name:That:Is:Long    $1,234,567.89
+    Assets:Another:Very:Deeply:Nested:Account:Name:That:Is:Also:Quite:Long
+
+2024-01-06 * Short
+    Expenses:X       $0.01
+    Assets:Y

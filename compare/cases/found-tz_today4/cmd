@@ -1,0 +1,1 @@
+TZ=Pacific/Auckland "$ABACUS" --now "2024-12-31 23:59:59" eval "today"

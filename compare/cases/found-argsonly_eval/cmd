@@ -1,0 +1,1 @@
+"$ABACUS" --args-only eval "2+2"

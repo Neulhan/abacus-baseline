@@ -1,0 +1,8 @@
+      $-1,234,567.90  Assets
+      $-1,234,567.89    Another:Very:Deeply:Nested:Account:Name:That:Is:Also:Quite:Long
+              $-0.01    Y
+       $1,234,567.90  Expenses
+       $1,234,567.89    Some:Very:Deeply:Nested:Account:Category:Name:That:Is:Long
+               $0.01    X
+--------------------
+                   0

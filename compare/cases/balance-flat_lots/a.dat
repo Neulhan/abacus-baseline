@@ -1,0 +1,12 @@
+2024-01-01 * Buy
+    Assets:Stock       10 AAPL {$100.00}
+    Assets:Cash
+
+2024-02-01 * Buy more
+    Assets:Stock        5 AAPL {$120.00} [2024-02-01]
+    Assets:Cash
+
+2024-03-01 * Sell
+    Assets:Cash       $1300.00
+    Assets:Stock      -10 AAPL @ $130.00
+    Income:Gain

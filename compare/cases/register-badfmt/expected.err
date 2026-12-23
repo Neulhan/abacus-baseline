@@ -1,0 +1,7 @@
+While calculating format expression:
+  nosuchfn
+While evaluating value expression:
+  nosuchfn
+  ^^^^^^^^
+While handling posting from streamed input:
+Error: Unknown identifier 'nosuchfn'

@@ -1,0 +1,40 @@
+While parsing file "", line 2:
+While parsing posting:
+  Expenses:Food:Groceries      $42.15
+
+Error: Unknown account 'Expenses:Food:Groceries'
+While parsing file "", line 6:
+While parsing posting:
+  Expenses:Housing:Rent       $1200.00
+
+Error: Unknown account 'Expenses:Housing:Rent'
+While parsing file "", line 10:
+While parsing posting:
+  Expenses:Food:Dining          $4.75
+
+Error: Unknown account 'Expenses:Food:Dining'
+While parsing file "", line 14:
+While parsing posting:
+  Assets:Bank:Checking        $3000.00
+
+Error: Unknown account 'Assets:Bank:Checking'
+While parsing file "", line 18:
+While parsing posting:
+  Expenses:Utilities:Power     $88.20
+
+Error: Unknown account 'Expenses:Utilities:Power'
+While parsing file "", line 22:
+While parsing posting:
+  Expenses:Food:Dining         $65.00
+
+Error: Unknown account 'Expenses:Food:Dining'
+While parsing file "", line 26:
+While parsing posting:
+  Expenses:Food:Groceries      $51.30
+
+Error: Unknown account 'Expenses:Food:Groceries'
+While parsing file "", line 30:
+While parsing posting:
+  Expenses:Health              $30.00
+
+Error: Unknown account 'Expenses:Health'

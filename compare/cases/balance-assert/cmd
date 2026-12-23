@@ -1,0 +1,1 @@
+"$ABACUS" -f - bal < a.dat

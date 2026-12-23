@@ -1,0 +1,1 @@
+TZ=Asia/Tokyo "$ABACUS" --now "2024-02-01 08:00:00" -f a.dat accounts -p "this month"

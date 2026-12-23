@@ -1,0 +1,1 @@
+"$ABACUS" --pedantic -f - accounts < a.dat

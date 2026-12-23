@@ -1,0 +1,18 @@
+~ Monthly
+    Expenses:Rent               $900.00
+    Assets:Checking
+
+= expr account =~ /Expenses:Food/
+    (Budget:Food)               -1.0
+
+2024-01-03 * Shop
+    Expenses:Food                $60.00
+    Assets:Checking
+
+2024-02-04 * Shop
+    Expenses:Food                $80.00
+    Assets:Checking
+
+2024-02-20 * Pay
+    Assets:Checking            $1500.00
+    Income:Job

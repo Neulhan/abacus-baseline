@@ -1,0 +1,4 @@
+While evaluating value expression:
+  (depth <= x)
+            ^
+Error: Unknown identifier 'x'
