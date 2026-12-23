@@ -148,3 +148,6 @@ test/semantic/generated/
 # 해커톤
 rust/target/
 /build/
+
+!/RESULT.md
+!/rust/src/**/abacus
